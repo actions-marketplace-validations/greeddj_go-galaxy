@@ -32,10 +32,11 @@ func CommonFlags() []cli.Flag {
 			Sources: cli.EnvVars("GO_GALAXY_DRY_RUN"),
 		},
 		&cli.StringFlag{
-			Name:    "cache-dir",
-			Usage:   "Local cache directory",
-			Value:   defaultCacheDir(),
-			Sources: cli.EnvVars("GO_GALAXY_CACHE_DIR", "ANSIBLE_GALAXY_CACHE_DIR"),
+			Name:  "cache-dir",
+			Usage: "Local cache directory",
+			Value: defaultCacheDir(),
+			// ~ and $VAR expand in the ANSIBLE_ spelling alone, as in ansible.
+			Sources: ansibleSources([]string{"GO_GALAXY_CACHE_DIR"}, "ANSIBLE_GALAXY_CACHE_DIR", false),
 		},
 	}
 }
@@ -49,13 +50,34 @@ func CollectionFlags() []cli.Flag {
 }
 
 // LockFlags is CollectionFlags for the lock command, with --check in place of
-// --frozen: lock resolves fresh on every run, so its only lockfile-reading
-// mode is the comparison --check asks for.
+// --frozen: lock resolves on every run, keeping the lockfile's pins, and
+// --check compares the result with the file instead of writing it.
 func LockFlags() []cli.Flag {
 	flags := collectionPathFlags()
 	flags = append(flags, collectionBehaviorFlags()...)
 	flags = append(flags, lockFileFlag(), checkFlag(), metricsFileFlag())
-	return flags
+	return append(flags, refreshSelectionFlags()...)
+}
+
+// refreshSelectionFlags narrow lock --refresh to the named entries. They have
+// no variable: a selection is one run's intent, and a stale export would
+// silently narrow a scheduled lock --check --refresh.
+func refreshSelectionFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringSliceFlag{
+			Name:    "collection",
+			Aliases: []string{"c"},
+			Usage: "With --refresh, set aside the pins of this collection and of what it reaches: its dependencies " +
+				"and the other collections of its git source on a branch or tag (repeatable or comma-separated); the other entries keep their pins " +
+				"where the new versions allow them",
+		},
+		&cli.StringSliceFlag{
+			Name: "role",
+			Usage: "With --refresh, set aside the pins of this role, by install or Galaxy name, and of what it " +
+				"reaches: its dependencies and the roles of its tarball URL (repeatable or comma-separated); the other entries " +
+				"keep their pins where the new versions allow them",
+		},
+	}
 }
 
 func collectionPathFlags() []cli.Flag {
@@ -65,14 +87,15 @@ func collectionPathFlags() []cli.Flag {
 			// treats it as the [galaxy] server fallback, but as a source here
 			// urfave's IsSet would report it like --server and outrank server_list.
 			Name:    "server",
-			Usage:   "Galaxy server URL",
+			Usage:   "Galaxy server URL, or the id of an entry in the configured server list",
 			Value:   defaultServerURL,
 			Sources: cli.EnvVars("GO_GALAXY_SERVER"),
 		},
 		&cli.StringFlag{
 			Name: "token",
 			Usage: "Galaxy API token for the configured server; only valid when a single server is in effect " +
-				"(configure per-server tokens in [galaxy_server.<id>] when using server_list)",
+				"(with a server list, give each server its token in [galaxy_server.<id>], " +
+				"[[tool.go-galaxy.servers]] or ANSIBLE_GALAXY_SERVER_<ID>_TOKEN)",
 			Sources: cli.EnvVars("GO_GALAXY_TOKEN"),
 		},
 		&cli.StringFlag{
@@ -93,16 +116,16 @@ func collectionPathFlags() []cli.Flag {
 			Usage:   "Path to download collections to",
 			Value:   defaultCollectionsPath,
 			// Source order is precedence, for the reason given on the timeout
-			// flag above.
-			Sources: cli.EnvVars("GO_GALAXY_COLLECTIONS_PATH", "GO_GALAXY_DOWNLOAD_PATH", "ANSIBLE_COLLECTIONS_PATH"),
+			// flag above; ~ and $VAR expand in the ANSIBLE_ spelling alone.
+			Sources: ansibleSources([]string{"GO_GALAXY_COLLECTIONS_PATH", "GO_GALAXY_DOWNLOAD_PATH"}, "ANSIBLE_COLLECTIONS_PATH", true),
 		},
 		&cli.StringFlag{
 			Name:  "roles-path",
 			Usage: "Path to install roles to",
 			Value: defaultRolesPath,
 			// Source order is precedence, for the reason given on the timeout
-			// flag above.
-			Sources: cli.EnvVars("GO_GALAXY_ROLES_PATH", "ANSIBLE_ROLES_PATH"),
+			// flag above; ~ and $VAR expand in the ANSIBLE_ spelling alone.
+			Sources: ansibleSources([]string{"GO_GALAXY_ROLES_PATH"}, "ANSIBLE_ROLES_PATH", true),
 		},
 		RequirementsFileFlag(),
 		&cli.StringFlag{
@@ -120,9 +143,9 @@ func collectionBehaviorFlags() []cli.Flag {
 			Name: "workers",
 			Usage: "Number of concurrent workers; accepted from 1 up to the CPU this process may use " +
 				"(at least 2), and outside that range the derived default is used instead",
-			// Value is load-bearing: urfave marks an exported empty variable as
-			// set without parsing it, so applyWorkers range-checks this Value,
-			// which is always inside 1..MaxAcceptedInstallWorkers.
+			// Value is load-bearing: applyWorkers takes an unset flag's Value
+			// without a range check, so it must stay inside
+			// 1..MaxAcceptedInstallWorkers.
 			Value:   galaxyhelpers.DefaultInstallWorkers(runtime.GOMAXPROCS(0)),
 			Sources: cli.EnvVars("GO_GALAXY_WORKERS"),
 		},
@@ -141,13 +164,14 @@ func collectionBehaviorFlags() []cli.Flag {
 			Name: "refresh",
 			Usage: "Re-resolve against the Galaxy servers instead of reusing cached metadata or the previous " +
 				"resolution; a cached artifact and its own version-specific metadata are still reused even " +
-				"if the server changed them - use --no-cache to force those too. Ignored with --offline, " +
-				"and wherever resolution comes from the lockfile rather than the servers",
+				"if the server changed them - use --no-cache to force those too. For lock, also set aside " +
+				"the pins the existing lockfile holds, or only those --collection and --role select. " +
+				"Ignored with --offline and under --frozen",
 			Sources: cli.EnvVars("GO_GALAXY_REFRESH"),
 		},
 		&cli.BoolFlag{
 			Name:    "clear-cache",
-			Usage:   "Clear local cache before installing",
+			Usage:   "Delete cached metadata, pins and artifacts before the run (with S3, the bucket's artifacts too)",
 			Sources: cli.EnvVars("GO_GALAXY_CLEAR_CACHE"),
 		},
 		&cli.BoolFlag{
@@ -174,7 +198,7 @@ func lockFileFlag() cli.Flag {
 func frozenFlag() cli.Flag {
 	return &cli.BoolFlag{
 		Name:    "frozen",
-		Usage:   "Fail if lockfile is missing or does not match resolved requirements",
+		Usage:   "Take every version from the lockfile instead of resolving; fail if it is missing or does not match the requirements",
 		Sources: cli.EnvVars("GO_GALAXY_FROZEN"),
 	}
 }
@@ -210,8 +234,8 @@ func LockInspectFlags() []cli.Flag {
 }
 
 // RequirementsFileFlag declares the one flag naming the requirements file,
-// requirements.yml or galaxy.toml by extension; unset, config.RequirementsPath
-// discovers galaxy.toml, then requirements.yml, which DefaultText states.
+// .yml, .yaml or .toml by extension, which config.RequirementsPath enforces;
+// unset, it discovers galaxy.toml, then requirements.yml, as DefaultText states.
 func RequirementsFileFlag() cli.Flag {
 	return &cli.StringFlag{
 		Name: "requirements-file",
@@ -219,10 +243,24 @@ func RequirementsFileFlag() cli.Flag {
 		// the install command; one file names both collections and roles
 		// there as it does here.
 		Aliases: []string{"r", "role-file"},
-		Usage: "Path to the requirements file: requirements.yml, or galaxy.toml by its .toml extension; " +
+		Usage: "Path to the requirements file, named *.yml or *.yaml for YAML or *.toml for galaxy.toml; " +
 			"unset, ./galaxy.toml is read when present, else ./requirements.yml",
 		DefaultText: "galaxy.toml if present, else requirements.yml",
 		Sources:     cli.EnvVars("GO_GALAXY_REQUIREMENTS_FILE", envRequirementsFileAnsible),
+	}
+}
+
+// MigrateFlags declares migrate's one flag, the requirements.yml it reads,
+// under the names every command takes it by. It has no variable and no
+// discovery: a CI export aimed at install must not pick migrate's input.
+func MigrateFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{
+			Name:    "requirements-file",
+			Aliases: []string{"r", "role-file"},
+			Usage:   "Path to the requirements.yml to migrate, named *.yml or *.yaml; galaxy.toml is written beside it",
+			Value:   galaxyhelpers.RequirementsYAMLName,
+		},
 	}
 }
 

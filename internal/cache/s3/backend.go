@@ -127,7 +127,7 @@ func (b *Backend) LoadStore(ctx context.Context) (*store.Store, error) {
 		Meta store.SnapshotMeta `json:"meta"`
 	}
 	if err := json.Unmarshal(data, &probe); err != nil {
-		return nil, err
+		return nil, corruptSnapshotError(key, err)
 	}
 	switch verr := store.ValidateSchema(probe.Meta.SchemaVersion); {
 	case errors.Is(verr, helpers.ErrOutdatedSchemaVersion):
@@ -138,9 +138,16 @@ func (b *Backend) LoadStore(ctx context.Context) (*store.Store, error) {
 
 	st := store.New()
 	if err := json.Unmarshal(data, st); err != nil {
-		return nil, err
+		return nil, corruptSnapshotError(key, err)
 	}
 	return st, nil
+}
+
+// corruptSnapshotError classifies a snapshot object that inflates but does not
+// decode as corrupt state, as the registry's and the local snapshot's are.
+func corruptSnapshotError(key string, err error) error {
+	return fmt.Errorf("%w: state object %s: %w (remove the object or clear the cache to rebuild the snapshot)",
+		helpers.ErrCorruptStateObject, key, err)
 }
 
 // SaveStore persists the snapshot to S3 as gzipped JSON. It must marshal via
@@ -182,10 +189,10 @@ func (b *Backend) ClearFiles(ctx context.Context) error {
 	return b.client.deleteAllUnderPrefix(ctx, b.key(artifactsPrefix))
 }
 
-// RecordProject records the project metadata in S3. The record itself is
-// built by store.NewProjectRecord, the same function the local backend's
+// RecordProject records the project metadata in S3. The record is built and
+// merged by store.ProjectRegistry.Record, the method the local backend's
 // registry goes through, so the object and the file hold one shape.
-func (b *Backend) RecordProject(ctx context.Context, requirementsFile, downloadPath, rolesPath string) error {
+func (b *Backend) RecordProject(ctx context.Context, run store.ProjectRun) error {
 	if err := b.Open(ctx); err != nil {
 		return err
 	}
@@ -193,11 +200,7 @@ func (b *Backend) RecordProject(ctx context.Context, requirementsFile, downloadP
 	if err != nil {
 		return err
 	}
-	if registry.Projects == nil {
-		registry.Projects = make(map[string]store.ProjectRecord)
-	}
-	projectPath, record := store.NewProjectRecord(requirementsFile, downloadPath, rolesPath)
-	registry.Projects[projectPath] = record
+	registry.Record(run)
 	return b.saveProjectRegistry(ctx, registry)
 }
 
@@ -209,10 +212,11 @@ func (b *Backend) LoadProjectRegistry(ctx context.Context) (*store.ProjectRegist
 		return nil, err
 	}
 	key := b.key(statePrefix, projectsObject)
+	location := "s3://" + b.cfg.Bucket + "/" + key
 	data, err := b.readObject(ctx, key)
 	if err != nil {
 		if errors.Is(err, errS3NotFound) {
-			return &store.ProjectRegistry{Projects: make(map[string]store.ProjectRecord)}, nil
+			return &store.ProjectRegistry{Projects: make(map[string]store.ProjectRecord), Location: location}, nil
 		}
 		return nil, err
 	}
@@ -224,6 +228,7 @@ func (b *Backend) LoadProjectRegistry(ctx context.Context) (*store.ProjectRegist
 	if registry.Projects == nil {
 		registry.Projects = make(map[string]store.ProjectRecord)
 	}
+	registry.Location = location
 	return &registry, nil
 }
 

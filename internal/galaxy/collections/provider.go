@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 
 	"github.com/Masterminds/semver/v3"
@@ -135,7 +134,7 @@ func (p *MetadataProvider) Universe(ctx context.Context, fqdn string) ([]solver.
 	}
 	raw, err := loadVersionsListCached(ctx, p.deps, versionsURL, policy)
 	if err != nil {
-		return nil, err
+		return nil, notPublishedError(err, fqdn, "")
 	}
 	return buildSolverUniverse(raw), nil
 }
@@ -160,7 +159,7 @@ func (p *MetadataProvider) Dependencies(ctx context.Context, fqdn string, v solv
 
 	base, err := p.boundBaseFor(ctx, col, fqdn, policy)
 	if err != nil {
-		return nil, err
+		return nil, notPublishedError(err, fqdn, v.Original())
 	}
 	cacheKey := helpers.ScopedDepsCacheKey(base, fmt.Sprintf("%s.%s@%s", ns, name, v.Original()))
 
@@ -168,14 +167,9 @@ func (p *MetadataProvider) Dependencies(ctx context.Context, fqdn string, v solv
 		return canonicalizeDependencies(fqdn, raw)
 	}
 
-	root, err := resolveRootMetadata(ctx, p.deps, col, policy, fqdn)
+	info, err := p.versionDocument(ctx, col, fqdn, v.Original(), policy, policy)
 	if err != nil {
-		return nil, err
-	}
-	p.recordBinding(fqdn, root.base)
-	info, err := fetchVersionMetadataCached(ctx, p.deps, root.base, root.versionsURL, v.Original(), policy)
-	if err != nil {
-		return nil, err
+		return nil, notPublishedError(err, fqdn, v.Original())
 	}
 	raw, err := parseDependencies(extractDependencies(info))
 	if err != nil {
@@ -183,6 +177,63 @@ func (p *MetadataProvider) Dependencies(ctx context.Context, fqdn string, v solv
 	}
 	cacheDeps(p.deps.st, policy, cacheKey, raw)
 	return canonicalizeDependencies(fqdn, raw)
+}
+
+// Preferred implements solver.Preferrer: the version galaxy.lock pins fqdn's
+// Galaxy entry to, read from the file alone, so a version the constraints
+// exclude costs nothing. A git or url pin and an unlocked fqdn have none.
+func (p *MetadataProvider) Preferred(_ context.Context, fqdn string) (solver.Version, bool, error) {
+	if _, pinned := p.pins[fqdn]; pinned {
+		return solver.Version{}, false, nil
+	}
+	locked, ok := p.deps.lockPrefs.galaxyVersion(fqdn)
+	if !ok {
+		return solver.Version{}, false, nil
+	}
+	v, err := solver.NewVersion(locked)
+	if err != nil {
+		// Unreachable: lockfile.Load holds every version to
+		// helpers.IsExactVersion, which is this same parse.
+		return solver.Version{}, false, nil
+	}
+	return v, true, nil
+}
+
+// Confirm implements solver.Preferrer: v is still published when the server
+// fqdn binds to, by its collection document read as Highest reads it, serves
+// v's document, the exact read Dependencies then makes from the cache.
+func (p *MetadataProvider) Confirm(ctx context.Context, fqdn string, v solver.Version) (bool, error) {
+	ns, name, err := splitFQDN(fqdn)
+	if err != nil {
+		return false, err
+	}
+	col := collection{Namespace: ns, Name: name, Source: p.sourceOf(fqdn)}
+	_, err = p.versionDocument(ctx, col, fqdn, v.Original(),
+		cacheManager.PolicyForConstraint(p.deps.cfg, false), cacheManager.PolicyForConstraint(p.deps.cfg, true))
+	if err == nil {
+		return true, nil
+	}
+	if !isUnknownPackageError(err) {
+		return false, err
+	}
+	// Gone from its server: recorded without output, since being asked is no
+	// decision; lockWithState warns once the result is known.
+	p.deps.lockPrefs.recordUnpublished(fqdn)
+	return false, nil
+}
+
+// versionDocument reads col's root document under rootPolicy, binding fqdn to
+// the server that answered, then that server's document for version under
+// versionPolicy: what Dependencies reads on a deps-cache miss, and Confirm.
+func (p *MetadataProvider) versionDocument(
+	ctx context.Context, col collection, fqdn, version string, rootPolicy, versionPolicy cacheManager.Policy,
+) (*types.GalaxyCollectionVersionInfo, error) {
+	root, err := resolveRootMetadata(ctx, p.deps, col, rootPolicy, fqdn)
+	if err != nil {
+		return nil, err
+	}
+	p.recordBinding(fqdn, root.base)
+	return fetchVersionMetadataCached(ctx, p.deps, root.base, root.versionsURL, version, versionPolicy)
 }
 
 // boundBaseFor returns the server base fqdn's deps-cache key is scoped to and
@@ -245,11 +296,21 @@ func (p *MetadataProvider) resolveRoot(
 // exist: the last 404 of an all-404 candidate walk, or ErrLoadMetadataFailed
 // from an empty candidate list. Anything else must abort the solve.
 func isUnknownPackageError(err error) bool {
-	if errors.Is(err, helpers.ErrLoadMetadataFailed) {
-		return true
+	return errors.Is(err, helpers.ErrLoadMetadataFailed) || isNotFoundStatus(err)
+}
+
+// notPublishedError reads an unknown-package answer where fqdn must exist (a pin,
+// or a document its server named) as the source lacking it, at version if set:
+// helpers.ErrNoSemverCandidates, exit 3, where a bare 404 claims no class.
+func notPublishedError(err error, fqdn, version string) error {
+	if !isUnknownPackageError(err) {
+		return err
 	}
-	statusErr, ok := errors.AsType[*cacheManager.HTTPStatusError](err)
-	return ok && statusErr.Code == http.StatusNotFound
+	what := fqdn
+	if version != "" {
+		what += " " + version
+	}
+	return fmt.Errorf("%w: %s is not published at its server: %w", helpers.ErrNoSemverCandidates, what, err)
 }
 
 // splitFQDN validates fqdn as "namespace.name", wrapping
@@ -272,7 +333,8 @@ func canonicalizeDependencies(fqdn string, raw map[string]string) (map[string]so
 		normalized := helpers.NormalizeConstraint(rawConstraint)
 		if normalized != "" {
 			if _, err := semver.NewConstraint(normalized); err != nil {
-				return nil, fmt.Errorf("invalid dependency constraint %q for %s -> %s: %w", rawConstraint, fqdn, dep, err)
+				//nolint:err113 // semver's error repeats the raw value, userinfo included, so it is dropped rather than wrapped
+				return nil, fmt.Errorf("invalid dependency constraint %q for %s -> %s", helpers.ValueForMessage(rawConstraint), fqdn, dep)
 			}
 		}
 		out[dep] = normalized
@@ -337,22 +399,73 @@ func compareRankedVersionsDescending(a, b rankedVersion) int {
 	}
 }
 
-// noDepsProvider wraps a solver.Provider for a --no-deps run: Highest and
-// Universe delegate unchanged, while Dependencies always reports none.
+// noDepsProvider wraps a solver.Provider for a --no-deps run: Highest,
+// Universe and Preferred delegate unchanged, while Dependencies reports none.
 type noDepsProvider struct {
 	solver.Provider
 }
 
+// serverBinder is the one part of Dependencies a --no-deps run keeps: binding
+// an exact pin, which the solver asks nothing else, to the server that has it.
+type serverBinder interface {
+	bindServer(ctx context.Context, fqdn string, v solver.Version) error
+}
+
 // NewNoDepsProvider wraps p so its Dependencies never contributes an edge,
-// leaving Highest/Universe delegated to p unchanged.
+// leaving Highest, Universe and Preferred delegated to p unchanged.
 func NewNoDepsProvider(p solver.Provider) solver.Provider {
 	return noDepsProvider{Provider: p}
 }
 
-// Dependencies always reports no dependencies, without ever calling the
-// wrapped provider.
-func (noDepsProvider) Dependencies(context.Context, string, solver.Version) (map[string]solver.Constraint, error) {
+// Dependencies reports no dependencies and never asks the wrapped provider for
+// them; it binds fqdn's server first, else an exact pin falls to the first one.
+func (p noDepsProvider) Dependencies(ctx context.Context, fqdn string, v solver.Version) (map[string]solver.Constraint, error) {
+	if binder, ok := p.Provider.(serverBinder); ok {
+		if err := binder.bindServer(ctx, fqdn, v); err != nil {
+			return nil, err
+		}
+	}
 	return map[string]solver.Constraint{}, nil
+}
+
+// Preferred forwards the wrapped provider's solver.Preferrer, which the
+// embedded interface would hide from the solver's type assertion; a wrapped
+// provider without one prefers nothing.
+func (p noDepsProvider) Preferred(ctx context.Context, fqdn string) (solver.Version, bool, error) {
+	if preferrer, ok := p.Provider.(solver.Preferrer); ok {
+		return preferrer.Preferred(ctx, fqdn)
+	}
+	return solver.Version{}, false, nil
+}
+
+// Confirm forwards the wrapped provider's solver.Preferrer as Preferred does;
+// the solver never asks it without a preference, which needs one.
+func (p noDepsProvider) Confirm(ctx context.Context, fqdn string, v solver.Version) (bool, error) {
+	if preferrer, ok := p.Provider.(solver.Preferrer); ok {
+		return preferrer.Confirm(ctx, fqdn, v)
+	}
+	return false, nil
+}
+
+// bindServer binds fqdn as Dependencies does: no request for one candidate, else
+// a root walk whose failure ends the solve, a pin no server has being
+// ErrNoSemverCandidates. A git or url pin has its own source.
+func (p *MetadataProvider) bindServer(ctx context.Context, fqdn string, v solver.Version) error {
+	if _, pinned := p.pins[fqdn]; pinned {
+		return nil
+	}
+	ns, name, err := splitFQDN(fqdn)
+	if err != nil {
+		return err
+	}
+	col := collection{Namespace: ns, Name: name, Source: p.sourceOf(fqdn)}
+	if _, err := p.boundBaseFor(ctx, col, fqdn, cacheManager.PolicyForConstraint(p.deps.cfg, true)); err != nil {
+		if isUnknownPackageError(err) {
+			return notPublishedError(err, fqdn, v.Original())
+		}
+		return fmt.Errorf("finding the server of %s: %w", fqdn, err)
+	}
+	return nil
 }
 
 // pinnedVersion returns the single version a git or url pin declares for

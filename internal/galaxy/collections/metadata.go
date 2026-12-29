@@ -78,7 +78,7 @@ func loadCollectionMetadata(
 
 // loadRootMetadataCached walks serverCandidates for col's root metadata and
 // returns it with the answering server's normalized base, which owns col for
-// the rest of the run. Only an all-candidates 404 advances to the next server.
+// the rest of the run. Only a 404, with web pages at most beside it, advances.
 func loadRootMetadataCached(
 	ctx context.Context,
 	deps collectionDeps,
@@ -93,7 +93,13 @@ func loadRootMetadataCached(
 			helpers.ErrLoadMetadataFailed, col.key(), col.Type)
 	}
 	var lastErr error
+	fqdn := col.Namespace + "." + col.Name
 	for _, srv := range serverCandidates(deps, col) {
+		if notFound := deps.absent.lookup(srv.base, fqdn); notFound != nil {
+			deps.runtime.Output.Debugf("Root metadata for %s: server %s answered 404 earlier this phase", fqdn, srv.label())
+			lastErr = notFound
+			continue
+		}
 		meta, ok, err := tryServerRootMetadata(ctx, deps, col, policy, srv)
 		if ok {
 			return meta, srv.base, nil
@@ -104,7 +110,8 @@ func loadRootMetadataCached(
 		// A 404 across this server's candidates means only that it lacks col,
 		// so try the next server; anything else, auth or availability included,
 		// must not be routed around and aborts the walk.
-		if statusErr, ok := errors.AsType[*cacheManager.HTTPStatusError](err); ok && statusErr.Code == http.StatusNotFound {
+		if isNotFoundStatus(err) {
+			deps.absent.record(srv.base, fqdn, err)
 			lastErr = err
 			continue
 		}
@@ -116,9 +123,9 @@ func loadRootMetadataCached(
 	return nil, "", helpers.ErrLoadMetadataFailed
 }
 
-// tryServerRootMetadata tries one server's apiRoot candidates and is the only
-// place a root-metadata failure is classified by status: all-404 lets the walk
-// move on, while 401/403 and an exhausted retryable status abort it.
+// tryServerRootMetadata tries one server's apiRoot candidates, deciding each by
+// its answer: a 404 moves on to the next, a web page is skipped, and any other
+// failure aborts the walk, as do web pages alone.
 func tryServerRootMetadata(
 	ctx context.Context,
 	deps collectionDeps,
@@ -129,7 +136,7 @@ func tryServerRootMetadata(
 	runtime := deps.runtime
 	st := deps.st
 
-	var lastErr error
+	var lastErr, webPage error
 	candidates := rootMetadataURLCandidates(srv.base, col, deps.apiRoots)
 	runtime.Output.Debugf("Root metadata candidates for %s on server %s: %s", col.key(), srv.label(), joinCandidateURLs(candidates))
 
@@ -137,19 +144,21 @@ func tryServerRootMetadata(
 		runtime.Output.Debugf("Root metadata GET %s", cand.url)
 		var root types.GalaxyCollection
 		if err := fetchJSONWithCachePolicy(ctx, runtime, cand.url, st, &root, policy); err != nil {
-			if statusErr, ok := errors.AsType[*cacheManager.HTTPStatusError](err); ok {
-				switch {
-				case statusErr.Code == http.StatusNotFound:
-					runtime.Output.Debugf("Root metadata 404 %s", cand.url)
-					lastErr = err
-					continue
-				case statusErr.Code == http.StatusUnauthorized, statusErr.Code == http.StatusForbidden:
-					return nil, false, fmt.Errorf("%w: server %s: %w", helpers.ErrGalaxyAuthFailed, srv.label(), err)
-				case helpers.IsRetryableHTTPStatus(statusErr.Code):
-					return nil, false, fmt.Errorf("%w: server %s: %w", helpers.ErrGalaxyServerUnavailable, srv.label(), err)
+			// A web page at an API root (galaxy.ansible.com's /v3) is skipped,
+			// never kept as lastErr: only a real 404 says the server lacks col.
+			if cacheManager.IsWebPage(err) {
+				runtime.Output.Debugf("Root metadata is a web page %s", cand.url)
+				if webPage == nil {
+					webPage = err
 				}
+				continue
 			}
-			return nil, false, err
+			if isNotFoundStatus(err) {
+				runtime.Output.Debugf("Root metadata 404 %s", cand.url)
+				lastErr = err
+				continue
+			}
+			return nil, false, rootAbortError(srv, err)
 		}
 		runtime.Output.Debugf("Root metadata OK %s", cand.url)
 		// Recorded only on success: a 404 means this collection is absent under
@@ -157,7 +166,33 @@ func tryServerRootMetadata(
 		deps.apiRoots.recordWinner(cand.base, cand.apiRoot)
 		return &root, true, nil
 	}
-	return nil, false, lastErr
+	return nil, false, serverWalkError(srv, lastErr, webPage)
+}
+
+// isNotFoundStatus reports whether err is a 404 answer, the one status that
+// says a server lacks something rather than that the server failed.
+func isNotFoundStatus(err error) bool {
+	statusErr, ok := errors.AsType[*cacheManager.HTTPStatusError](err)
+	return ok && statusErr.Code == http.StatusNotFound
+}
+
+// rootAbortError names the server whose status answer aborts the walk; any
+// other failure already names what failed and is returned as is.
+func rootAbortError(srv serverCandidate, err error) error {
+	if _, ok := errors.AsType[*cacheManager.HTTPStatusError](err); ok {
+		return fmt.Errorf("server %s: %w", srv.label(), err)
+	}
+	return err
+}
+
+// serverWalkError ends a server whose candidates none answered: its last 404,
+// else an abort when only web pages answered, which are no evidence of absence
+// (an SSO front serves every path its login page), else nil for no candidates.
+func serverWalkError(srv serverCandidate, last404, webPage error) error {
+	if last404 != nil || webPage == nil {
+		return last404
+	}
+	return fmt.Errorf("server %s answers a web page at every API root: %w", srv.label(), webPage)
 }
 
 // fetchVersionMetadataCached fetches metadata for a specific version.

@@ -3,14 +3,19 @@ package exitcode
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"syscall"
 	"testing"
 	"time"
 
+	cacheManager "github.com/greeddj/go-galaxy/internal/galaxy/cache"
 	"github.com/greeddj/go-galaxy/internal/galaxy/helpers"
 	"github.com/greeddj/go-galaxy/internal/galaxy/solver"
 )
@@ -26,6 +31,36 @@ var errTestSaveFailure = errors.New("simulated save failure")
 // errTestUnreadableCause stands in for a requirements file that exists but
 // fails to parse, a cause other than fs.ErrNotExist, in fromErrorCases.
 var errTestUnreadableCause = errors.New("yaml: unexpected end of file")
+
+// errTestDialRefused is the cause net/http gives a refused dial.
+var errTestDialRefused error = &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+
+// transportFailure builds the *url.Error net/http returns when client.Do fails
+// before any response, around cause.
+func transportFailure(cause error) error {
+	return &url.Error{Op: "Get", URL: "https://h/api/v3/", Err: cause}
+}
+
+// notJSONCause returns the *json.SyntaxError a web UI page gives a decoder.
+func notJSONCause() error {
+	var out map[string]any
+	return json.Unmarshal([]byte("<!doctype html>"), &out)
+}
+
+// wrongShapeCause returns the *json.UnmarshalTypeError a document of the wrong
+// shape gives a decoder.
+func wrongShapeCause() error {
+	var out map[string]any
+	return json.Unmarshal([]byte("[]"), &out)
+}
+
+// metadataStatus builds the status error a Galaxy metadata GET answered with
+// code gives, as the solver wraps it mid-resolve.
+func metadataStatus(code int) error {
+	return fmt.Errorf("fetching dependencies of a.b@1.0.0: %w", &cacheManager.HTTPStatusError{
+		URL: "https://h/api/v3/collections/a/b/versions/1.0.0/", Status: fmt.Sprintf("%d %s", code, http.StatusText(code)), Code: code,
+	})
+}
 
 // exitCase is one FromError classification expectation.
 type exitCase struct {
@@ -112,14 +147,14 @@ var fromErrorCases = []exitCase{
 		wantCode: ExitInstall,
 	},
 	{
-		name:     "download url off its server's artifact",
-		err:      fmt.Errorf("lockfile: a.b: %w", helpers.ErrDownloadURLNotServerArtifact),
+		name:     "download url off its server's origin",
+		err:      fmt.Errorf("lockfile: a.b: %w", helpers.ErrDownloadURLOffServerOrigin),
 		wantCode: ExitInstall,
 	},
 	{
 		// The same refusal met under --frozen is a lockfile verdict first.
-		name:     "frozen download url off its server's artifact",
-		err:      fmt.Errorf("%w: a.b: %w", helpers.ErrLockfileInvalid, helpers.ErrDownloadURLNotServerArtifact),
+		name:     "frozen download url off its server's origin",
+		err:      fmt.Errorf("%w: a.b: %w", helpers.ErrLockfileInvalid, helpers.ErrDownloadURLOffServerOrigin),
 		wantCode: ExitLock,
 	},
 	{
@@ -130,6 +165,58 @@ var fromErrorCases = []exitCase{
 	{
 		name:     "galaxy server unavailable",
 		err:      fmt.Errorf("%w: server a: ctx", helpers.ErrGalaxyServerUnavailable),
+		wantCode: ExitNetwork,
+	},
+	{
+		// The shape cache.FetchJSONWithCachePolicy gives a refused dial or a
+		// failed DNS lookup: bare, this *url.Error matches no class at all.
+		name:     "galaxy server unreachable",
+		err:      fmt.Errorf("%w: %w", helpers.ErrGalaxyServerUnavailable, transportFailure(errTestDialRefused)),
+		wantCode: ExitNetwork,
+	},
+	{
+		// The same wrap around a Ctrl-C still exits as the interrupt it is.
+		name:     "galaxy server unreachable, canceled cause",
+		err:      fmt.Errorf("%w: %w", helpers.ErrGalaxyServerUnavailable, transportFailure(context.Canceled)),
+		wantCode: ExitInterrupt,
+	},
+	{
+		// A version document answered with a web UI page; an API-root probe
+		// answered so beside a real 404 is passed over and never gets here.
+		name:     "galaxy metadata not JSON",
+		err:      fmt.Errorf("%w: %s: %w", helpers.ErrMetadataNotJSON, "https://h/api/v3/versions/1.0.0/", notJSONCause()),
+		wantCode: ExitNetwork,
+	},
+	{
+		// The server walk's abort when every API root answered a web page,
+		// as an SSO front does: not the unknown-package path, so never 3.
+		name: "galaxy server answers only web pages",
+		err: fmt.Errorf("failed to load root metadata: server a answers a web page at every API root: %w",
+			fmt.Errorf("%w: %s: %w", helpers.ErrMetadataNotJSON, "https://h/api/v3/collections/ns/x/", notJSONCause())),
+		wantCode: ExitNetwork,
+	},
+	{
+		// Any metadata document, not only an API root: the status error
+		// carries its class itself, so no producer has to wrap it.
+		name:     "galaxy metadata status 401",
+		err:      metadataStatus(http.StatusUnauthorized),
+		wantCode: ExitNetwork,
+	},
+	{
+		name:     "galaxy metadata status 500",
+		err:      metadataStatus(http.StatusInternalServerError),
+		wantCode: ExitNetwork,
+	},
+	{
+		// A 404 carries no class: each producer says what it means there,
+		// so one that reaches here bare is a producer's gap, exit 1.
+		name:     "galaxy metadata status 404, bare",
+		err:      metadataStatus(http.StatusNotFound),
+		wantCode: ExitError,
+	},
+	{
+		name:     "galaxy metadata of the wrong shape",
+		err:      fmt.Errorf("%w: %s: %w", helpers.ErrMetadataMalformed, "https://h/api/v3/collections/a/b/", wrongShapeCause()),
 		wantCode: ExitNetwork,
 	},
 	{
@@ -201,6 +288,73 @@ var fromErrorCases = []exitCase{
 		name: "requirements unreadable",
 		err: fmt.Errorf("failed to load requirements file: %w: %w", helpers.ErrRequirementsUnreadable,
 			&fs.PathError{Op: "open", Path: "requirements.yml", Err: fs.ErrPermission}),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "requirements file named without a known extension",
+		err:      fmt.Errorf("%w: %q", helpers.ErrRequirementsFileName, "/dev/stdin"),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "migrate input named other than yml or yaml",
+		err:      fmt.Errorf("%w: %q is a galaxy.toml already", helpers.ErrMigrateSourceName, "galaxy.toml"),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "migrate target already exists",
+		err:      fmt.Errorf("%w: galaxy.toml; migrate never replaces it", helpers.ErrProjectFileExists),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "refresh selection names no collection",
+		err:      fmt.Errorf("%w: %s %q", helpers.ErrInvalidRefreshSelection, "--collection", "nodot"),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "refresh selection names no collection, wrapped",
+		err:      fmt.Errorf("lock: %w", fmt.Errorf("%w: %s %q", helpers.ErrInvalidRefreshSelection, "--role", "bad/name")),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "refresh selection without --refresh",
+		err:      helpers.ErrRefreshSelectionWithoutRefresh,
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "refresh selection without --refresh, wrapped",
+		err:      fmt.Errorf("lock: %w", helpers.ErrRefreshSelectionWithoutRefresh),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "refresh selection the lockfile pins nothing for",
+		err:      fmt.Errorf("%w %s: %s", helpers.ErrRefreshSelectionNotLocked, "galaxy.lock", "collection a.b, role foo"),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "refresh selection the lockfile pins nothing for, wrapped",
+		err:      fmt.Errorf("lock: %w", fmt.Errorf("%w %s: %s", helpers.ErrRefreshSelectionNotLocked, "galaxy.lock", "role foo")),
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "refresh selection over a lockfile that does not load",
+		err:      helpers.ErrRefreshSelectionLockfileUnreadable,
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "refresh selection over a lockfile that does not load, wrapped",
+		err:      fmt.Errorf("lock: %w", helpers.ErrRefreshSelectionLockfileUnreadable),
+		wantCode: ExitUsage,
+	},
+	{
+		// The load error is rendered, not wrapped, so it cannot pull the exit to ExitLock.
+		name: "refresh selection over a lockfile that does not load, its cause rendered",
+		err: fmt.Errorf("%w: galaxy.lock cannot be read (%v); a plain `go-galaxy lock` replaces a file that does not load",
+			helpers.ErrRefreshSelectionLockfileUnreadable, fmt.Errorf("%w: bad", helpers.ErrLockfileInvalid)), //nolint:errorlint
+		wantCode: ExitUsage,
+	},
+	{
+		name:     "requirements path not a regular file",
+		err:      fmt.Errorf("failed to load requirements file: %w: dir.yml", helpers.ErrRequirementsNotRegular),
 		wantCode: ExitUsage,
 	},
 	{
@@ -316,6 +470,14 @@ var fromErrorCases = []exitCase{
 		wantCode: ExitCacheCorrupt,
 	},
 	{
+		// The shape internal/cache/s3's LoadStore builds for a snapshot that
+		// inflates but does not decode; the JSON cause must not change it.
+		name: "state object that will not decode",
+		err: fmt.Errorf("%w: state object %s: %w",
+			helpers.ErrCorruptStateObject, "state/store.json.gz", &json.SyntaxError{Offset: 1}),
+		wantCode: ExitCacheCorrupt,
+	},
+	{
 		// A newer-than-supported schema version describes this reader, not
 		// damaged bytes: see ExitCacheCorrupt's own doc comment for why this
 		// is ExitUsage rather than ExitCacheCorrupt.
@@ -331,10 +493,18 @@ var fromErrorCases = []exitCase{
 		wantCode: ExitUsage,
 	},
 	{
+		// cleanup's verdict on a project directory left with no file to read:
+		// recorded state, not a corrupt cache, so it is not ExitCacheCorrupt.
+		name:     "recorded project has no requirements file or lockfile",
+		err:      fmt.Errorf("%w: %q (restore ...)", helpers.ErrProjectRequirementsMissing, "/p"),
+		wantCode: ExitUsage,
+	},
+	{
 		name:     "conflicting namespace name",
 		err:      fmt.Errorf("%w: ctx", helpers.ErrConflictingNamespaceName),
 		wantCode: ExitUsage,
 	},
+	{name: "unknown collection source", err: fmt.Errorf("collections[0]: %w: ctx", helpers.ErrUnknownCollectionSource), wantCode: ExitUsage},
 	{
 		name:     "versions paging exceeded",
 		err:      fmt.Errorf("%w: ctx", helpers.ErrVersionsPagingExceeded),
@@ -367,6 +537,11 @@ var fromErrorCases = []exitCase{
 	{
 		name:     "archive duplicate entry",
 		err:      fmt.Errorf("%w: ctx", helpers.ErrArchiveDuplicateEntry),
+		wantCode: ExitInstall,
+	},
+	{
+		name:     "archive directory where the ready marker goes",
+		err:      fmt.Errorf("%w: .ready", helpers.ErrArchiveEntryShadowsReadyMarker),
 		wantCode: ExitInstall,
 	},
 	{
@@ -485,7 +660,7 @@ func TestGalaxyServerConfigErrorsMapToUsage(t *testing.T) {
 	}
 }
 
-// integritySentinels lists every artifact-digest sentinel exhaustively, as
+// integritySentinels lists every isIntegrityError sentinel exhaustively, as
 // galaxyServerConfigSentinels does, since each must exit ExitIntegrity.
 //
 //nolint:gochecknoglobals // a fixed table consumed by one test, not mutable shared state
@@ -495,9 +670,16 @@ var integritySentinels = []struct {
 }{
 	{name: "sha256 mismatch", err: helpers.ErrSHA256Mismatch},
 	{name: "malformed artifact sha256", err: helpers.ErrMalformedArtifactSHA256},
+	{name: "manifest chain mismatch", err: helpers.ErrManifestChainMismatch},
+	{name: "git commit mismatch", err: helpers.ErrGitCommitMismatch},
+	{name: "git artifact identity mismatch", err: helpers.ErrGitArtifactIdentityMismatch},
+	{name: "role artifact identity mismatch", err: helpers.ErrRoleArtifactIdentityMismatch},
+	{name: "url artifact identity mismatch", err: helpers.ErrURLArtifactIdentityMismatch},
+	{name: "url artifact sha256 mismatch", err: helpers.ErrURLArtifactSHA256Mismatch},
+	{name: "locked artifact identity mismatch", err: helpers.ErrLockedArtifactIdentityMismatch},
 }
 
-// TestIntegritySentinelsMapToExitIntegrity pins every artifact-digest
+// TestIntegritySentinelsMapToExitIntegrity pins every integrity
 // sentinel to ExitIntegrity, wrapped so the check goes through errors.Is
 // rather than requiring exact identity.
 func TestIntegritySentinelsMapToExitIntegrity(t *testing.T) {
@@ -887,6 +1069,24 @@ func TestGenericSentinelsMapToExitError(t *testing.T) {
 	}
 }
 
+// TestMigrateRoundTripIsAGenericFailure pins that a galaxy.toml migrate could
+// not read back exits 1 however it is wrapped, even over a usage cause that
+// was rendered with %v so it cannot classify the exit.
+func TestMigrateRoundTripIsAGenericFailure(t *testing.T) {
+	t.Parallel()
+	//nolint:errorlint // the usage cause is rendered with %v on purpose, as migrate renders it.
+	rendered := fmt.Errorf("%w: %v", helpers.ErrMigrateRoundTrip, helpers.ErrUnsupportedRequirementsFormat)
+	for name, err := range map[string]error{
+		"bare":                        helpers.ErrMigrateRoundTrip,
+		"wrapped":                     fmt.Errorf("requirements.yml: %w; nothing was written", helpers.ErrMigrateRoundTrip),
+		"over a rendered usage cause": fmt.Errorf("requirements.yml: %w; nothing was written", rendered),
+	} {
+		if got := FromError(err); got != ExitError {
+			t.Errorf("%s: FromError(%v) = %d, want %d", name, err, got, ExitError)
+		}
+	}
+}
+
 // fakeSignal is a non-syscall.Signal os.Signal implementation used to verify
 // FromSignal's fallback path.
 type fakeSignal struct{}
@@ -952,7 +1152,7 @@ func serverSuppliedURLPolicyCases() []serverSuppliedURLPolicyCase {
 	download := fmt.Errorf("%w: %q", helpers.ErrDownloadURLUserinfo, "https://h/a.tar.gz")
 	metadata := fmt.Errorf("%w: %q", helpers.ErrMetadataURLUserinfo, "https://h/api/v3/versions/")
 	query := fmt.Errorf("lockfile: a.b: %w", helpers.ErrDownloadURLQuery)
-	offServer := fmt.Errorf("lockfile: a.b: %w", helpers.ErrDownloadURLNotServerArtifact)
+	offServer := fmt.Errorf("lockfile: a.b: %w", helpers.ErrDownloadURLOffServerOrigin)
 
 	return []serverSuppliedURLPolicyCase{
 		{name: "download url, bare", err: download},

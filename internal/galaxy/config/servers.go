@@ -98,11 +98,11 @@ type Server struct {
 	Token                 Secret
 	InsecureSkipTLSVerify bool
 	// urlFromFile reports whether URL came from an ansible.cfg or galaxy.toml
-	// rather than an operator channel. Provenance never leaves this package;
-	// tokenPairingOffense is the sole reader.
+	// rather than an operator channel. Provenance never leaves this package: it
+	// feeds tokenPairingOffense and the implicit server's sourceFile.
 	urlFromFile bool
-	// tokenFromFile reports whether Token came from a section's token key as
-	// a literal; it also reads true when no token was set at all, which is
+	// tokenFromFile reports whether Token came from a section's token key, a
+	// galaxy.toml ${VAR} included; it also reads true with no token at all,
 	// harmless only because tokenPairingOffense checks Token.IsSet() first.
 	tokenFromFile bool
 	// insecureFromFile is true only when InsecureSkipTLSVerify is true
@@ -142,14 +142,17 @@ var galaxyServerKnownKeys = map[string]bool{
 // ANSIBLE_GALAXY_SERVER_<ID>_* variable name.
 var serverIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
+// IsServerID reports whether id is spelled as a server_list id may be, so a
+// caller can tell an id-shaped value, safe to print, from anything else.
+func IsServerID(id string) bool { return serverIDPattern.MatchString(id) }
+
 // serverSections is the per-server configuration one file supplies: the
 // [galaxy_server.<id>] sections of an ansible.cfg, or the
 // [[tool.go-galaxy.servers]] entries of a galaxy.toml, never a mix of both.
 type serverSections struct {
-	byID          map[string]map[string]string
-	operatorToken map[string]bool
-	file          string
-	ids           []string
+	byID map[string]map[string]string
+	file string
+	ids  []string
 }
 
 // ansibleSections wraps ansible.cfg's sections; path is "" only when no file
@@ -163,10 +166,9 @@ func ansibleSections(ansCfg ansibleConfig, path string) serverSections {
 // alike; validate_certs is spelled as the boolean it was.
 func projectSections(project projectSettings) serverSections {
 	sections := serverSections{
-		byID:          make(map[string]map[string]string, len(project.Servers)),
-		operatorToken: make(map[string]bool, len(project.Servers)),
-		ids:           make([]string, 0, len(project.Servers)),
-		file:          project.Path,
+		byID: make(map[string]map[string]string, len(project.Servers)),
+		ids:  make([]string, 0, len(project.Servers)),
+		file: project.Path,
 	}
 	for _, s := range project.Servers {
 		kv := map[string]string{"url": s.URL}
@@ -177,7 +179,6 @@ func projectSections(project projectSettings) serverSections {
 			kv["validate_certs"] = strconv.FormatBool(*s.ValidateCerts)
 		}
 		sections.byID[s.ID] = kv
-		sections.operatorToken[s.ID] = s.TokenExpanded
 		sections.ids = append(sections.ids, s.ID)
 	}
 	return sections
@@ -191,11 +192,16 @@ func resolveServers(cfg *Config, c *cli.Command, ansCfg ansibleConfig, project p
 	if len(project.Servers) > 0 {
 		sections = projectSections(project)
 	}
-	ids := resolveServerList(ansCfg, sections.ids)
+	ids, listSource := resolveServerList(ansCfg, sections.ids)
 
 	servers, err := resolveServerCandidates(cfg, c, ids, sections)
 	if err != nil {
 		return err
+	}
+	// A list that decided takes the verbose credit from the single server it
+	// outranked; --server names its own source and is credited to no one.
+	if !c.IsSet("server") && len(ids) > 0 {
+		creditServerList(cfg, listSource)
 	}
 	// Credited only when a resolved server was built from a galaxy.toml entry:
 	// an exported-empty server list or an anonymous --server leaves the
@@ -305,19 +311,37 @@ func resolveExplicitServer(value string, ids []string, sections serverSections) 
 	return server, nil, err
 }
 
-// resolveServerList returns the trimmed, non-empty ids of server_list:
-// ANSIBLE_GALAXY_SERVER_LIST whenever it is set, even to "", else galaxy.toml's
+// serverListSource names where resolveServerList read its ids.
+type serverListSource uint8
+
+const (
+	serverListFromAnsibleCfg serverListSource = iota
+	serverListFromEnv
+	serverListFromProject
+)
+
+// creditServerList moves the debug credit to the list that decided Servers:
+// the single ansible-side server it outranked loses its own, and galaxy.toml's
+// list is credited through ProjectSettingsUsed instead.
+func creditServerList(cfg *Config, source serverListSource) {
+	cfg.AnsibleServerUsed, cfg.AnsibleServerEnvUsed = false, false
+	cfg.AnsibleServerListUsed = source != serverListFromProject
+	cfg.AnsibleServerListEnvUsed = source == serverListFromEnv
+}
+
+// resolveServerList returns the trimmed, non-empty ids of server_list and their
+// source: ANSIBLE_GALAXY_SERVER_LIST whenever set, even to "", else galaxy.toml's
 // entries in file order, else [galaxy] server_list; whitespace-only is unset.
-func resolveServerList(ansCfg ansibleConfig, projectIDs []string) []string {
-	raw := ansCfg.Galaxy.ServerList
+func resolveServerList(ansCfg ansibleConfig, projectIDs []string) ([]string, serverListSource) {
+	raw, source := ansCfg.Galaxy.ServerList, serverListFromAnsibleCfg
 	if v, ok := os.LookupEnv("ANSIBLE_GALAXY_SERVER_LIST"); ok {
-		raw = v
+		raw, source = v, serverListFromEnv
 	} else if len(projectIDs) > 0 {
-		return projectIDs
+		return projectIDs, serverListFromProject
 	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil
+		return nil, source
 	}
 
 	var ids []string
@@ -326,7 +350,7 @@ func resolveServerList(ansCfg ansibleConfig, projectIDs []string) []string {
 			ids = append(ids, p)
 		}
 	}
-	return ids
+	return ids, source
 }
 
 // validateServerIDs requires every id to match serverIDPattern and refuses
@@ -364,18 +388,14 @@ func buildServerList(ids []string, sections serverSections) ([]Server, []string,
 	return servers, warnings, nil
 }
 
-// buildSectionServer builds id from its section and stamps what a section
-// alone cannot tell: the file it came from, and a token that was a ${VAR}
-// reference in galaxy.toml, which the pairing rule treats as the operator's.
+// buildSectionServer builds id from its section and stamps the file it came
+// from, which a section alone cannot tell, for the pairing rule's message.
 func buildSectionServer(id string, sections serverSections) (Server, []string, error) {
 	server, warnings, err := buildServer(id, sections.byID[id])
 	if err != nil {
 		return Server{}, warnings, err
 	}
 	server.sourceFile = sections.file
-	if sections.operatorToken[id] {
-		server.tokenFromFile = false
-	}
 	return server, warnings, nil
 }
 
@@ -589,7 +609,7 @@ func checkOriginConflicts(servers []Server) error {
 
 // tokenPairingOffense reports which pairing violation s commits, if any: an
 // operator token sent to a file-sourced URL, checked first as the graver
-// fault, or over a file-disabled TLS check. A section's literal token is exempt.
+// fault, or over a file-disabled TLS check. A section's own token is exempt.
 func tokenPairingOffense(s Server) error {
 	if !s.Token.IsSet() || s.tokenFromFile {
 		return nil

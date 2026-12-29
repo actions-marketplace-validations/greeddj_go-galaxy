@@ -1,6 +1,9 @@
 package solver
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // testPkgFoo and testVersion100 are this file's dominant test fixture
 // literals, pulled out as consts purely to satisfy goconst - they carry no
@@ -187,9 +190,9 @@ func TestPickPackagePinFirst(t *testing.T) {
 	s.ps.derive(term{Package: "alpha", Set: mustSet(t, "^1.0.0"), Positive: true}, mustDummyCause(t, s))
 	s.ps.derive(term{Package: "zed", Set: mustSet(t, "=1.0.0"), Positive: true}, mustDummyCause(t, s))
 
-	pkg, ok := s.pickPackage()
-	if !ok || pkg != "zed" {
-		t.Fatalf("pickPackage = (%q, %v), want (\"zed\", true): the exact pin must win over name order", pkg, ok)
+	pkg, ok, err := s.pickPackage(t.Context())
+	if err != nil || !ok || pkg != "zed" {
+		t.Fatalf("pickPackage = (%q, %v, %v), want (\"zed\", true, nil): the exact pin must win over name order", pkg, ok, err)
 	}
 }
 
@@ -200,4 +203,41 @@ func mustDummyCause(t *testing.T, s *solveState) int {
 	t.Helper()
 	idx, _ := s.store.add(&incompatibility{Terms: []term{{Package: "\x00dummy", Set: fullVerSet(), Positive: true}}})
 	return idx
+}
+
+// TestInvalidRootConstraintNamesTheRoot pins that a requirement's unparsable
+// constraint names its parent as "root", never the synthetic package's NUL,
+// and that a dependency's names the real parent unchanged.
+func TestInvalidRootConstraintNamesTheRoot(t *testing.T) {
+	t.Parallel()
+	p := newFakeProvider().withVersions(testPkgFoo, testVersion100)
+	_, err := Solve(t.Context(), []Requirement{{Package: testPkgFoo, Constraint: ">=1.0 <<2"}}, p)
+	if err == nil || !strings.Contains(err.Error(), "for root -> foo") || strings.ContainsRune(err.Error(), 0) {
+		t.Fatalf("Solve error = %q, want it to name the parent as %q with no NUL", err, "root")
+	}
+
+	p = newFakeProvider().withVersions(testPkgFoo, testVersion100).withVersions("bar", testVersion100).
+		withDeps(testPkgFoo, testVersion100, map[string]string{"bar": ">=1.0 <<2"})
+	_, err = Solve(t.Context(), []Requirement{{Package: testPkgFoo, Constraint: testVersion100}}, p)
+	if err == nil || !strings.Contains(err.Error(), "for foo -> bar") {
+		t.Fatalf("Solve error = %q, want it to name the parent %q", err, testPkgFoo)
+	}
+}
+
+// TestDependencyConstraintRefusalNamesItOnce pins that a dependency constraint
+// the solver refuses is named by newVerSet's refusal alone, once, with the
+// userinfo of a URL cut.
+func TestDependencyConstraintRefusalNamesItOnce(t *testing.T) {
+	t.Parallel()
+	p := newFakeProvider().withVersions(testPkgFoo, testVersion100).withVersions("bar", testVersion100).
+		withDeps(testPkgFoo, testVersion100, map[string]string{"bar": "https://u:" + "s3cret@h.example/x"})
+	_, err := Solve(t.Context(), []Requirement{{Package: testPkgFoo, Constraint: testVersion100}}, p)
+	if err == nil {
+		t.Fatal("Solve accepted a URL as a dependency constraint")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "invalid dependency constraint for") || strings.Count(msg, "h.example/x") != 1 ||
+		strings.Contains(msg, "s3cret") {
+		t.Fatalf("Solve error = %q, want the constraint named once without its userinfo", msg)
+	}
 }

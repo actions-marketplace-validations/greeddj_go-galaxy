@@ -18,7 +18,7 @@ const (
 
 	// ExtractMarkerPrefix starts the marker name, suffixed with the artifact
 	// sha256, that a finished extraction writes in a collection's version .info
-	// directory or a role's directory; verifyExtractMarker also checks a tally.
+	// directory or a role's directory; extractmarker.Check also checks a tally.
 	ExtractMarkerPrefix = ".extract-done."
 
 	// RequirementsTOMLName is the file discovery looks for first when no flag
@@ -55,6 +55,10 @@ const (
 	// bounds what the manifest chain scan RETAINS until the stream ends, which
 	// archive/tar alone would let reach gigabytes; 1024 is darwin's PATH_MAX.
 	ArchiveMaxEntryNameLen = 1024
+	// ArchiveLinkMaxHops bounds the links one archive entry passes through: the
+	// cycle guard, above 1 since Python's tarfile follows a link to a link. Both
+	// treearchive's writer and manifest's chain check hold a chain to it.
+	ArchiveLinkMaxHops = 8
 	// ArchiveProbeMaxBytes caps the decompressed bytes archive.ProbeTarGz reads
 	// before ErrArtifactTarHeaderNotFound. It must clear 4,196,352, what archive/tar
 	// may read before its first header; re-derive it whenever archive/tar changes.
@@ -231,9 +235,9 @@ const (
 	// between requests. It bounds the default only, not --download-workers.
 	MaxDefaultDownloadWorkers = 32
 
-	// StoreSnapshotSchemaVersion is the snapshot schema version. Bump it for any
-	// change, additive included: an older binary sharing a cache must fail with
-	// ErrUnsupportedSchemaVersion rather than drop buckets it does not know.
+	// StoreSnapshotSchemaVersion is the snapshot schema version. Bump it for a new
+	// bucket or a change older binaries must refuse; an optional field they may
+	// drop needs none.
 	StoreSnapshotSchemaVersion = 9
 
 	// CacheEntryMaxAge is the retention window for persisted cache entries; one

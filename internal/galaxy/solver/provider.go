@@ -14,6 +14,18 @@ import (
 // decision heuristic and root-requirement processing rely on.
 const rootPkg = "\x00root"
 
+// rootLabel is how every message names the synthetic root package.
+const rootLabel = "root"
+
+// displayPkg renders pkg for an error message: the root reads rootLabel, as the
+// failure report names it, and its NUL never reaches the operator's terminal.
+func displayPkg(pkg string) string {
+	if pkg == rootPkg {
+		return rootLabel
+	}
+	return pkg
+}
+
 // rootVersionString is the single version of the synthetic root package.
 const rootVersionString = "0.0.0"
 
@@ -97,8 +109,8 @@ func (v Version) sv() *semver.Version {
 // errors.Is(err, ctx.Err()) true for a cancellation it observes.
 type Provider interface {
 	// Highest returns the registry-reported highest version of pkg, unchecked
-	// against any constraint (the core checks membership). When ok is false or
-	// err is non-nil, the core falls back to Universe.
+	// against any constraint (the core checks membership). When ok is false,
+	// the core falls back to Universe; a non-nil err ends the solve.
 	Highest(ctx context.Context, pkg string) (Version, bool, error)
 
 	// Universe returns every published version of pkg, deduplicated by
@@ -110,4 +122,18 @@ type Provider interface {
 	// Constraint. A malformed key or constraint must be returned as an error
 	// here, never left for the core to guess at.
 	Dependencies(ctx context.Context, pkg string, v Version) (map[string]Constraint, error)
+}
+
+// Preferrer is an optional Provider extension, found by type assertion: a
+// package whose preference passes its accumulation and is confirmed is picked
+// before all but exact pins and decided there.
+type Preferrer interface {
+	// Preferred returns the version the caller wants kept for pkg, or ok false,
+	// asked at most once per package per Solve; an error ends the solve. Being
+	// asked is no decision, so neither method may warn or print.
+	Preferred(ctx context.Context, pkg string) (Version, bool, error)
+	// Confirm reports whether pkg's preferred version v may be decided, such as
+	// that it is still published: asked once v passes pkg's accumulation, at most
+	// once per package. False drops the preference; an error ends the solve.
+	Confirm(ctx context.Context, pkg string, v Version) (bool, error)
 }

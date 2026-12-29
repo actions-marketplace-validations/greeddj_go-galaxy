@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/greeddj/go-galaxy/internal/galaxy/helpers"
 	"github.com/greeddj/go-galaxy/internal/galaxy/requirements"
 	"github.com/greeddj/go-galaxy/internal/galaxy/store"
+	"github.com/greeddj/go-galaxy/internal/galaxy/urlsource"
 )
 
 // resolvedRole is one role the run installs. Source is its locator, the one
@@ -122,7 +124,8 @@ func dedupeRoleLevel(deps collectionDeps, taken map[string]resolvedRole, level [
 		}
 		if prior.Src != rr.req.Src || prior.Version != rr.req.Version {
 			deps.runtime.Output.Warnf("Role %s: already requested as %s@%s; ignoring %s@%s asked for by %s (first wins, as in ansible-galaxy)",
-				rr.req.Name, prior.Src, displayRoleVersion(prior.Version), rr.req.Src, displayRoleVersion(rr.req.Version), rr.declaredBy)
+				rr.req.Name, helpers.ValueForMessage(prior.Src), displayRoleVersion(prior.Version),
+				helpers.ValueForMessage(rr.req.Src), displayRoleVersion(rr.req.Version), rr.declaredBy)
 		}
 	}
 	return out
@@ -130,12 +133,20 @@ func dedupeRoleLevel(deps collectionDeps, taken map[string]resolvedRole, level [
 
 // roleSrcOf renders what a resolved role was asked for as, the way the
 // requirement spelled it: the Galaxy name for a Galaxy role, the repository
-// for a git role.
+// for a git role, the URL its locator carries for a url role.
 func roleSrcOf(r resolvedRole) string {
-	if r.GalaxyName != "" {
+	switch {
+	case r.GalaxyName != "":
 		return r.GalaxyName
+	case urlsource.IsLocator(r.Source):
+		loc, err := urlsource.ParseLocator(r.Source)
+		if err != nil {
+			return r.Source
+		}
+		return loc.URL
+	default:
+		return r.Repository
 	}
-	return r.Repository
 }
 
 func displayRoleVersion(v string) string {
@@ -293,15 +304,63 @@ func newGitRoleRequest(deps collectionDeps, req requirements.RoleRequirement) (g
 	}, nil
 }
 
-// resolveGitRole resolves a git role the way expandGitRoot resolves a git
-// collection: replay the pin, refuse a miss under --offline, re-advertise
-// under --refresh, else fetch the repository and build the role.
+// resolveGitRole resolves a git role as expandGitRoot resolves a git
+// collection, after the lockfile's pin under lock: replay the pin, refuse a
+// miss under --offline, re-advertise under --refresh, else fetch and build.
 func resolveGitRole(ctx context.Context, deps collectionDeps, req requirements.RoleRequirement) (rolePin, error) {
 	greq, err := newGitRoleRequest(deps, req)
 	if err != nil {
 		return rolePin{}, err
 	}
+	if locked, ok := deps.lockPrefs.role(req); ok {
+		if pin, kept, err := resolveLockedGitRole(ctx, deps, greq, locked.Commit, locked.Version); kept || err != nil {
+			return pin, err
+		}
+	}
 	return resolveGitRoleRequest(ctx, deps, greq, "")
+}
+
+// resolveLockedGitRole is the git path for a role the lockfile pins at commit
+// under label: a recorded pin of both replays, --offline refuses a miss, else that
+// commit is fetched, its pin recorded as lockedPinPolicy allows. kept=false: gone.
+func resolveLockedGitRole(
+	ctx context.Context, deps collectionDeps, greq gitRoleRequest, commit, label string,
+) (rolePin, bool, error) {
+	policy := cacheManager.PolicyForConstraint(deps.cfg, greq.ref.IsCommit())
+	if replayed, ok, err := replayLockedRolePin(ctx, deps, greq, policy, commit, label); ok {
+		return replayed, true, err
+	}
+	if deps.cfg != nil && deps.cfg.Offline {
+		return rolePin{}, true, fmt.Errorf("%w: role source %s@%s: locked commit %s is not recorded in the cache",
+			helpers.ErrOfflineMode, greq.display, greq.ref.Name, commit)
+	}
+	policy, err := lockedPinPolicy(ctx, deps, policy, greq.url, greq.ref, greq.cred, commit, label)
+	if err != nil {
+		return rolePin{}, true, err
+	}
+	pin, err := acquireRole(ctx, deps, greq, policy, commit, label, "")
+	if errors.Is(err, helpers.ErrGitCommitNotFound) {
+		deps.lockPrefs.warnRolef(deps.runtime.Output, greq.name, "Locked role %s: commit %s is no longer served by %s; resolving the role anew",
+			greq.name, commit, greq.display)
+		return rolePin{}, false, nil
+	}
+	return pin, true, err
+}
+
+// replayLockedRolePin replays the pin recorded for greq when it holds commit
+// under label and its artifact is cached; ok=false sends the caller to fetch.
+func replayLockedRolePin(
+	ctx context.Context, deps collectionDeps, greq gitRoleRequest, policy cacheManager.Policy, commit, label string,
+) (rolePin, bool, error) {
+	if !lockedPinReadable(deps, policy) {
+		return rolePin{}, false, nil
+	}
+	pin, ok := deps.st.GetRolePin(greq.pinKey)
+	if !ok || pin.Commit != commit || pin.Version != label {
+		return rolePin{}, false, nil
+	}
+	replayed, err := replayRolePin(ctx, deps, greq, pin)
+	return replayed, err != nil || replayed.locator != "", err
 }
 
 // resolveGitRoleRequest is the git path shared by an scm role and a mapped
@@ -322,48 +381,64 @@ func resolveGitRoleRequest(ctx context.Context, deps collectionDeps, greq gitRol
 	if refreshed, ok, err := refreshRolePin(ctx, deps, greq, policy, galaxySHA); ok || err != nil {
 		return refreshed, err
 	}
-	return acquireRole(ctx, deps, greq, policy, "", galaxySHA)
+	return acquireRole(ctx, deps, greq, policy, "", "", galaxySHA)
 }
 
 // refreshRolePin is the cheap half of --refresh for a branch or tag pin: one
-// advertisement, and if the commit is unchanged and the artifact is still
-// cached, the pin stands. ok=false when there is no pin to refresh.
+// advertisement, and if the commit and its label are unchanged and the
+// artifact is still cached, the pin stands. ok=false when there is no pin.
 func refreshRolePin(
 	ctx context.Context, deps collectionDeps, greq gitRoleRequest, policy cacheManager.Policy, galaxySHA string,
 ) (rolePin, bool, error) {
-	if deps.cfg == nil || !deps.cfg.Refresh || greq.ref.IsCommit() {
+	if !refreshReadsPin(deps, greq.ref) {
 		return rolePin{}, false, nil
 	}
 	pin, ok := deps.st.GetRolePin(greq.pinKey)
 	if !ok {
 		return rolePin{}, false, nil
 	}
-	commit, _, err := deps.runtime.Git.Advertise(ctx, greq.url, greq.ref, greq.cred)
+	gitCtx, cancel := context.WithTimeout(ctx, deps.runtime.GitDeadline())
+	defer cancel()
+	commit, refName, err := deps.runtime.Git.Advertise(gitCtx, greq.url, greq.ref, greq.cred)
 	if err != nil {
+		return rolePin{}, false, artifactDeadlineError(ctx, gitCtx, deps.runtime.GitDeadline(), err)
+	}
+	// A fetch by commit reaches no ref name, so HEAD's label is the branch
+	// this advertisement names, the one a fetch with no commit would reach.
+	label := roleVersionFor(greq.ref, refName)
+	if replayed, ok, err := standingRolePin(ctx, deps, greq, policy, pin, commit, label); ok || err != nil {
+		return replayed, true, err
+	}
+	refreshed, err := acquireRole(ctx, deps, greq, policy, commit, label, galaxySHA)
+	return refreshed, true, err
+}
+
+// standingRolePin replays pin when the advertisement left its commit and
+// label as recorded and its artifact is still cached; ok=false sends the
+// caller to acquire what the advertisement named.
+func standingRolePin(
+	ctx context.Context, deps collectionDeps, greq gitRoleRequest, policy cacheManager.Policy, pin store.RolePinEntry, commit, label string,
+) (rolePin, bool, error) {
+	if commit != pin.Commit {
+		return rolePin{}, false, nil
+	}
+	replayed, err := replayRolePin(ctx, deps, greq, pin)
+	if err != nil || replayed.locator == "" || replayed.version != label {
 		return rolePin{}, false, err
 	}
-	if commit == pin.Commit {
-		replayed, err := replayRolePin(ctx, deps, greq, pin)
-		if err != nil {
-			return rolePin{}, true, err
-		}
-		if replayed.locator != "" {
-			if policy.Write {
-				deps.st.SetRolePin(greq.pinKey, pin)
-			}
-			return replayed, true, nil
-		}
+	if policy.Write {
+		deps.st.SetRolePin(greq.pinKey, pin)
 	}
-	refreshed, err := acquireRole(ctx, deps, greq, policy, commit, galaxySHA)
-	return refreshed, true, err
+	return replayed, true, nil
 }
 
 // replayRolePin re-validates a recorded pin, which is cache state, and
 // replays it only while its artifact is still stored; otherwise it returns
 // the zero rolePin so discovery fetches now, while it holds the ref.
 func replayRolePin(ctx context.Context, deps collectionDeps, greq gitRoleRequest, pin store.RolePinEntry) (rolePin, error) {
-	if !gitsource.IsCommitHash(pin.Commit) {
-		return rolePin{}, fmt.Errorf("%w: recorded role pin for %s names commit %q", helpers.ErrInvalidGitLocator, greq.display, pin.Commit)
+	if !greq.ref.Admits(pin.Commit) {
+		return rolePin{}, fmt.Errorf("%w: recorded role pin for %s@%s names commit %q",
+			helpers.ErrInvalidGitLocator, greq.display, greq.ref.Name, helpers.TruncateForMessage(pin.Commit))
 	}
 	if !helpers.IsRoleVersion(pin.Version) {
 		return rolePin{}, fmt.Errorf("%w: recorded role pin for %s names version %q",
@@ -413,11 +488,11 @@ func sourceDepsToPin(deps []gitsource.RoleDependency) []store.RolePinDep {
 	return out
 }
 
-// acquireRole fetches the repository, builds the role, stores the artifact
-// and records the pin. A non-empty commit is the tip an advertisement just
-// resolved, so exactly that commit is fetched.
+// acquireRole fetches the repository, builds the role, stores the artifact and
+// records the pin when policy writes. A non-empty commit is fetched exactly; a
+// non-empty label is the version it installs as, else the ref name reached decides.
 func acquireRole(
-	ctx context.Context, deps collectionDeps, greq gitRoleRequest, policy cacheManager.Policy, commit, galaxySHA string,
+	ctx context.Context, deps collectionDeps, greq gitRoleRequest, policy cacheManager.Policy, commit, label, galaxySHA string,
 ) (rolePin, error) {
 	runtime := deps.runtime
 	runtime.Output.Printf("Fetching role %s from %s@%s", greq.name, greq.display, greq.ref.Name)
@@ -443,7 +518,10 @@ func acquireRole(
 		runtime.Output.Warnf("%s: Galaxy recorded commit %s for %s but the repository advertises %s; "+
 			"the repository wins, as it does for ansible-galaxy", greq.display, galaxySHA, greq.ref.Name, result.Commit)
 	}
-	version := roleVersionFor(greq.ref, result.RefName)
+	version := label
+	if version == "" {
+		version = roleVersionFor(greq.ref, result.RefName)
+	}
 	pin := rolePin{
 		deps:       result.Dependencies,
 		locator:    gitsource.Locator{URL: greq.url.String(), Commit: result.Commit}.String(),

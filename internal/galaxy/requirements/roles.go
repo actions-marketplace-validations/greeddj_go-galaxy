@@ -92,6 +92,8 @@ func parseRoleItem(item any) (RoleRequirement, []string, error) {
 		}
 		req, err := finishRole(spec)
 		return req, nil, err
+	case nil:
+		return RoleRequirement{}, nil, fmt.Errorf("%w: the entry has no value", helpers.ErrInvalidRoleEntry)
 	case map[string]any:
 		spec, warnings, err := parseRoleMap(v)
 		if err != nil {
@@ -114,7 +116,7 @@ func parseRoleString(value string) (roleSpec, error) {
 	}
 	if strings.Count(value, ",") > roleSpecMaxCommas {
 		return roleSpec{}, fmt.Errorf("%w: %q has more than %d commas; the format is src[,version[,name]]",
-			helpers.ErrInvalidRoleEntry, helpers.TruncateForMessage(value), roleSpecMaxCommas)
+			helpers.ErrInvalidRoleEntry, helpers.ValueForMessage(value), roleSpecMaxCommas)
 	}
 	parts := strings.Split(value, ",")
 	spec := roleSpec{src: strings.TrimSpace(parts[roleSpecSrc])}
@@ -157,6 +159,9 @@ func parseRoleMap(value map[string]any) (roleSpec, []string, error) {
 			warnings = append(warnings, "ignoring unknown key "+helpers.TruncateForMessage(key)+" on a role entry")
 		}
 	}
+	if err := checkEntryValues(helpers.ErrInvalidRoleEntry, value, roleMapKeys(), ""); err != nil {
+		return roleSpec{}, nil, err
+	}
 	spec, err := roleMapSpec(value)
 	if err != nil {
 		return roleSpec{}, nil, err
@@ -177,7 +182,7 @@ func roleMapSpec(value map[string]any) (roleSpec, error) {
 	if role := stringField(value, "role"); role != "" {
 		if strings.Contains(role, ",") {
 			return roleSpec{}, fmt.Errorf("%w: an old-style role: %q carries a comma",
-				helpers.ErrInvalidRoleEntry, helpers.TruncateForMessage(role))
+				helpers.ErrInvalidRoleEntry, helpers.ValueForMessage(role))
 		}
 		spec.name = role
 		if spec.src == "" {
@@ -196,14 +201,11 @@ func roleMapSpec(value map[string]any) (roleSpec, error) {
 	return spec, nil
 }
 
-// stringField reads one scalar key of a mapping as a trimmed string; a
-// non-string scalar (a bare 1.0 version) is rendered, a missing key is "".
+// stringField reads one key checkEntryValues passed as a trimmed string; a
+// missing key is "".
 func stringField(value map[string]any, key string) string {
-	raw, ok := value[key]
-	if !ok || raw == nil {
-		return ""
-	}
-	return strings.TrimSpace(fmt.Sprint(raw))
+	raw, _ := value[key].(string)
+	return strings.TrimSpace(raw)
 }
 
 // splitScmPrefix cuts ansible's "scm+url" spelling: the text before the
@@ -221,7 +223,7 @@ func splitScmPrefix(src string) (string, string) {
 // and the install name it ends up with.
 func finishRole(spec roleSpec) (RoleRequirement, error) {
 	if spec.scm != "" && spec.scm != TypeGit {
-		return RoleRequirement{}, fmt.Errorf("%w %q (only git is supported)", helpers.ErrUnsupportedRoleScm, spec.scm)
+		return RoleRequirement{}, fmt.Errorf("%w %q (only git is supported)", helpers.ErrUnsupportedRoleScm, helpers.ValueForMessage(spec.scm))
 	}
 	if spec.version == "*" {
 		spec.version = ""
@@ -231,7 +233,7 @@ func finishRole(spec roleSpec) (RoleRequirement, error) {
 		return RoleRequirement{}, err
 	}
 	if !helpers.IsRoleInstallName(req.Name) {
-		return RoleRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidRoleInstallName, helpers.TruncateForMessage(req.Name))
+		return RoleRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidRoleInstallName, helpers.ValueForMessage(req.Name))
 	}
 	return req, nil
 }
@@ -245,9 +247,9 @@ func classifyRole(spec roleSpec) (RoleRequirement, error) {
 		return gitRole(spec)
 	case isURLRoleSource(spec.src):
 		return urlRole(spec)
-	case looksLikeSourceName(spec.src) || strings.HasSuffix(strings.ToLower(spec.src), ".tar.gz"):
+	case helpers.LooksLikeSourceName(spec.src) || strings.HasSuffix(strings.ToLower(spec.src), ".tar.gz"):
 		return RoleRequirement{}, fmt.Errorf("%w %q (only Galaxy roles, git and url sources are supported)",
-			helpers.ErrUnsupportedRoleSource, helpers.URLForMessage(spec.src))
+			helpers.ErrUnsupportedRoleSource, helpers.ValueForMessage(spec.src))
 	default:
 		return galaxyRole(spec)
 	}
@@ -269,7 +271,7 @@ func urlRole(spec roleSpec) (RoleRequirement, error) {
 		return RoleRequirement{}, err
 	}
 	if spec.version != "" && !helpers.IsRoleVersion(spec.version) {
-		return RoleRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidRoleVersion, helpers.TruncateForMessage(spec.version))
+		return RoleRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidRoleVersion, helpers.ValueForMessage(spec.version))
 	}
 	name := spec.name
 	if name == "" {
@@ -323,10 +325,10 @@ func gitRole(spec roleSpec) (RoleRequirement, error) {
 func galaxyRole(spec roleSpec) (RoleRequirement, error) {
 	if !helpers.IsRoleName(spec.src) {
 		return RoleRequirement{}, fmt.Errorf("%w: %q is not owner.role with each half matching ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
-			helpers.ErrInvalidRoleName, helpers.TruncateForMessage(spec.src))
+			helpers.ErrInvalidRoleName, helpers.ValueForMessage(spec.src))
 	}
 	if spec.version != "" && !helpers.IsRoleVersion(spec.version) {
-		return RoleRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidRoleVersion, helpers.TruncateForMessage(spec.version))
+		return RoleRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidRoleVersion, helpers.ValueForMessage(spec.version))
 	}
 	name := spec.name
 	if name == "" {
@@ -392,7 +394,7 @@ func ParseRoleDependency(dep gitsource.RoleDependency) (RoleRequirement, Depende
 // before source classification: a no-dot name is local, a name with two or
 // more dots is a collection's role.
 func dependencySkip(spec roleSpec) DependencySkip {
-	if spec.scm != "" || gitsource.IsPointer(spec.src) || looksLikeSourceName(spec.src) {
+	if spec.scm != "" || gitsource.IsPointer(spec.src) || helpers.LooksLikeSourceName(spec.src) {
 		return DependencyInstalled
 	}
 	switch strings.Count(spec.src, ".") {

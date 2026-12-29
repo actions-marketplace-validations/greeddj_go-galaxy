@@ -101,7 +101,7 @@ func initInstall(ctx context.Context, cfg *config.Config, runtime *infra.Infra) 
 	// environment. cfg.Check is deliberately not read, since lock --check
 	// --refresh still honors --refresh.
 	if cfg.Refresh && cfg.Offline {
-		runtime.Output.Warnf("--offline: skipping --refresh; cached state is the only source of truth offline")
+		runtime.Output.Warnf("--offline: skipping --refresh, since an offline run asks no server")
 	}
 	runtime.Output.Printf("Init cache backend")
 	backend, err := cacheBackend.New(cfg, runtime)
@@ -147,7 +147,6 @@ func initInstall(ctx context.Context, cfg *config.Config, runtime *infra.Infra) 
 	if err := clearCacheIfRequested(lockCtx, cfg, runtime, backend, st); err != nil {
 		return lockCtx, nil, err
 	}
-	recordProjectUnlessDryRun(lockCtx, cfg, runtime, backend)
 
 	committed = true
 	return lockCtx, &installState{
@@ -192,14 +191,36 @@ func clearCacheIfRequested(
 	return backend.ClearFiles(ctx)
 }
 
+// loadRootsAndRecordProject is loadRoots followed, only on success, by the
+// registry record (with the install paths when installs), under the holder ctx
+// before any discovery commit, so a file failing to load keeps the last record.
+func loadRootsAndRecordProject(
+	ctx context.Context, cfg *config.Config, runtime *infra.Infra, backend cacheManager.Backend, installs bool,
+) ([]collection, []requirements.RoleRequirement, error) {
+	roots, roleRoots, err := loadRoots(cfg, runtime)
+	if err != nil {
+		return nil, nil, err
+	}
+	recordProjectUnlessDryRun(ctx, cfg, runtime, backend, installs)
+	return roots, roleRoots, nil
+}
+
 // recordProjectUnlessDryRun records this project in the registry except
-// under --dry-run: a previewed broken requirements file enrolled there would
-// abort every cleanup sharing this cache.
-func recordProjectUnlessDryRun(ctx context.Context, cfg *config.Config, runtime *infra.Infra, backend cacheManager.Backend) {
+// under --dry-run, which previews and so enrolls nothing for the destructive
+// cleanup to act on; a failed record only warns.
+func recordProjectUnlessDryRun(
+	ctx context.Context, cfg *config.Config, runtime *infra.Infra, backend cacheManager.Backend, installs bool,
+) {
 	if cfg.DryRun {
 		return
 	}
-	if err := backend.RecordProject(ctx, cfg.RequirementsFile, cfg.DownloadPath, cfg.RolesPath); err != nil {
+	run := store.ProjectRun{
+		RequirementsFile: cfg.RequirementsFile,
+		CollectionsPath:  cfg.DownloadPath,
+		RolesPath:        cfg.RolesPath,
+		Installs:         installs,
+	}
+	if err := backend.RecordProject(ctx, run); err != nil {
 		runtime.Output.Warnf("Failed to record project: %v", err)
 	}
 }
@@ -228,7 +249,7 @@ func sweepDeadRunTemps(ctx context.Context, runtime *infra.Infra, backend cacheM
 func prepareInstallPlan(
 	ctx context.Context, cfg *config.Config, runtime *infra.Infra, state *installState, root *os.Root,
 ) (*installPlan, error) {
-	roots, roleRoots, err := loadRoots(cfg, runtime)
+	roots, roleRoots, err := loadRootsAndRecordProject(ctx, cfg, runtime, state.backend, true)
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +356,9 @@ func resolveOrLoadLockfile(
 func loadRoots(cfg *config.Config, runtime *infra.Infra) ([]collection, []requirements.RoleRequirement, error) {
 	runtime.Output.Printf("Load collections from requirements file")
 	collectionsDirect, file, err := loadRequirements(cfg.RequirementsFile, "")
+	if err == nil {
+		err = checkRootSources(cfg, file.Collections)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load requirements file: %w", err)
 	}

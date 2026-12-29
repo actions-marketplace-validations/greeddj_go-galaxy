@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -204,6 +205,91 @@ func TestMultiServerAdvancesOnPlain404(t *testing.T) {
 	if e := findLockEntry(t, lf, "ns.b"); e.Source != srvB.URL() {
 		t.Fatalf("ns.b lockfile source = %q, want %q", e.Source, srvB.URL())
 	}
+}
+
+// TestMultiServerNoDepsExactPinFindsItsServer pins that --no-deps binds an
+// exact pin to the server that has it, as a resolve with dependencies does:
+// ns.b is only on B, so install fetches it from B and lock records B.
+func TestMultiServerNoDepsExactPinFindsItsServer(t *testing.T) {
+	t.Parallel()
+	srvA := fakegalaxy.New(t)
+	srvB := fakegalaxy.New(t)
+	srvB.AddVersion("ns", "b", "1.0.0", nil)
+	servers := []config.Server{{ID: "a", URL: srvA.URL()}, {ID: "b", URL: srvB.URL()}}
+	const pinned = "collections:\n  - name: ns.b\n    version: \"1.0.0\"\n"
+
+	installCfg := newMultiServerConfig(t, servers, pinned)
+	installCfg.NoDeps = true
+	if err := collections.Start(context.Background(), installCfg, multiServerRuntime(installCfg)); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	msAssertInstalled(t, installCfg.DownloadPath, "b")
+
+	lockCfg := newMultiServerConfig(t, servers, pinned)
+	lockCfg.NoDeps = true
+	lf := msLockFile(t, lockCfg, multiServerRuntime(lockCfg))
+	if e := findLockEntry(t, lf, "ns.b"); e.Source != srvB.URL() {
+		t.Fatalf("ns.b lockfile source = %q, want %q", e.Source, srvB.URL())
+	}
+}
+
+// TestMultiServerNoDepsBindFailureEndsTheResolve pins that a --no-deps exact
+// pin whose server walk fails ends the resolve as with dependencies: 3 for a
+// pin no server has, 4 for a failing server, never a first-server fallback.
+func TestMultiServerNoDepsBindFailureEndsTheResolve(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		arm      func(srvA *fakegalaxy.Server)
+		name     string
+		wantCode int
+	}{
+		{name: "pin no server has", arm: func(*fakegalaxy.Server) {}, wantCode: exitcode.ExitResolution},
+		{name: "first server refuses", arm: func(srvA *fakegalaxy.Server) {
+			srvA.Fail(fakegalaxy.EndpointRootMetadata, "ns", "gone", fakegalaxy.Fault{Status: http.StatusUnauthorized, Count: -1})
+		}, wantCode: exitcode.ExitNetwork},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			srvA := fakegalaxy.New(t)
+			srvB := fakegalaxy.New(t)
+			tt.arm(srvA)
+			servers := []config.Server{{ID: "a", URL: srvA.URL()}, {ID: "b", URL: srvB.URL()}}
+			cfg := newMultiServerConfig(t, servers, "collections:\n  - name: ns.gone\n    version: \"1.0.0\"\n")
+			cfg.NoDeps = true
+			err := collections.Start(context.Background(), cfg, multiServerRuntime(cfg))
+			if got := exitcode.FromError(err); got != tt.wantCode {
+				t.Fatalf("exit = %d, want %d; err = %v", got, tt.wantCode, err)
+			}
+			if errors.Is(err, helpers.ErrInstallationFailed) {
+				t.Fatalf("err = %v, want the resolve to fail, not an install item", err)
+			}
+		})
+	}
+}
+
+// TestMultiServerNoDepsFailedBindRecordsNothing pins that a --no-deps resolve
+// whose server walk failed records no resolution: once B recovers, the next run
+// on the same cache finds ns.b there instead of replaying the first server.
+func TestMultiServerNoDepsFailedBindRecordsNothing(t *testing.T) {
+	t.Parallel()
+	srvA := fakegalaxy.New(t)
+	srvB := fakegalaxy.New(t)
+	srvB.AddVersion("ns", "b", "1.0.0", nil)
+	outage := fakegalaxy.Fault{Status: http.StatusServiceUnavailable, Count: helpers.FetchRetryMaxAttempts}
+	srvB.Fail(fakegalaxy.EndpointRootMetadata, "ns", "b", outage)
+	servers := []config.Server{{ID: "a", URL: srvA.URL()}, {ID: "b", URL: srvB.URL()}}
+	cfg := newMultiServerConfig(t, servers, "collections:\n  - name: ns.b\n    version: \"1.0.0\"\n")
+	cfg.NoDeps = true
+
+	err := collections.Start(context.Background(), cfg, multiServerRuntime(cfg))
+	if got := exitcode.FromError(err); got != exitcode.ExitNetwork {
+		t.Fatalf("first run exit = %d, want %d; err = %v", got, exitcode.ExitNetwork, err)
+	}
+	if err := collections.Start(context.Background(), cfg, multiServerRuntime(cfg)); err != nil {
+		t.Fatalf("second run after B recovered: %v", err)
+	}
+	msAssertInstalled(t, cfg.DownloadPath, "b")
 }
 
 // TestMultiServerAuthFailureAbortsClosed pins that a 401 from A aborts the
@@ -745,5 +831,54 @@ func TestMultiServerSourceSwitchForcesReinstall(t *testing.T) {
 	}
 	if got := srvB.Total(); got == 0 {
 		t.Fatal("srvB.Total() = 0, want > 0 (a source switch must force a real reinstall from B, not a silent skip)")
+	}
+}
+
+// TestMultiServerUnknownSourceExitsUsageBeforeAnyRequest pins that a source:
+// naming no server of the run exits 2 from install, lock and install --frozen,
+// the last over a lock written with hub configured, before any request.
+func TestMultiServerUnknownSourceExitsUsageBeforeAnyRequest(t *testing.T) {
+	t.Parallel()
+	hub := fakegalaxy.New(t)
+	other := fakegalaxy.New(t)
+	hub.AddVersion("ns", "x", "1.0.0", nil)
+
+	req := buildMultiServerRequirements([]msReqSpec{{name: "ns.x", source: "hub"}})
+	locked := newMultiServerConfig(t, []config.Server{{ID: "hub", URL: hub.URL()}}, req)
+	msLockFile(t, locked, multiServerRuntime(locked))
+	if _, err := os.Stat(filepath.Join(locked.CacheDir, helpers.StoreDBProjects)); err != nil {
+		t.Fatalf("the lock run recorded no project registry: %v", err)
+	}
+	before := hub.Total()
+
+	for _, tc := range []struct {
+		run    func(context.Context, *config.Config, *infra.Infra) error
+		name   string
+		frozen bool
+	}{
+		{name: "install", run: collections.Start},
+		{name: "lock", run: collections.Lock},
+		{name: "install --frozen", run: collections.Start, frozen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := newMultiServerConfig(t, []config.Server{{ID: "a", URL: other.URL()}}, req)
+			cfg.RequirementsFile = locked.RequirementsFile
+			cfg.Frozen = tc.frozen
+
+			err := tc.run(context.Background(), cfg, multiServerRuntime(cfg))
+			if !errors.Is(err, helpers.ErrUnknownCollectionSource) {
+				t.Fatalf("error = %v, want helpers.ErrUnknownCollectionSource", err)
+			}
+			if got := exitcode.FromError(err); got != exitcode.ExitUsage {
+				t.Fatalf("exit code = %d, want %d (usage)", got, exitcode.ExitUsage)
+			}
+			if got := other.Total() + hub.Total() - before; got != 0 {
+				t.Fatalf("%d requests reached a server, want 0", got)
+			}
+			if _, err := os.Stat(filepath.Join(cfg.CacheDir, helpers.StoreDBProjects)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("project registry stat = %v, want fs.ErrNotExist: a refused file must record nothing", err)
+			}
+		})
 	}
 }

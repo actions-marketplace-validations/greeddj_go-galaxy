@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/greeddj/go-galaxy/internal/galaxy/collections"
 	"github.com/greeddj/go-galaxy/internal/galaxy/config"
@@ -216,7 +217,7 @@ func TestRoleForeignDirectoryIsRefused(t *testing.T) {
 	f := newRoleFixture(t)
 	f.writeRequirements(t, "roles:\n  - src: git+"+roleBaseURL+"\n    name: base\n")
 	foreign := filepath.Join(f.rolePath("base"), "tasks")
-	if err := os.MkdirAll(foreign, 0o755); err != nil { //nolint:gosec // test directory
+	if err := os.MkdirAll(foreign, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(foreign, "main.yml"), []byte("- debug: msg=mine\n"), 0o600); err != nil {
@@ -230,7 +231,7 @@ func TestRoleForeignDirectoryIsRefused(t *testing.T) {
 
 	// The same directory with ansible-galaxy's record is a Galaxy-installed
 	// role, and is replaced.
-	if err := os.MkdirAll(filepath.Join(f.rolePath("base"), "meta"), 0o755); err != nil { //nolint:gosec // test directory
+	if err := os.MkdirAll(filepath.Join(f.rolePath("base"), "meta"), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 	info := filepath.Join(f.rolePath("base"), "meta", ".galaxy_install_info")
@@ -750,7 +751,7 @@ func TestRoleCleanup(t *testing.T) {
 		"  - src: git+"+roleBaseURL+"\n    version: v1.0.0\n    name: pinned\n")
 	f.mustInstall(t)
 	foreign := filepath.Join(f.rolesPath, "handwritten", "tasks")
-	if err := os.MkdirAll(foreign, 0o755); err != nil { //nolint:gosec // test directory
+	if err := os.MkdirAll(foreign, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 	pinnedLocator := gitsource.Locator{URL: roleBaseURL, Commit: fakeCommit("role-base-1")}.String()
@@ -804,8 +805,9 @@ func TestRoleCleanupDryRunAndLegacyProject(t *testing.T) {
 	f.cfg.DryRun = false
 
 	// An older binary re-recording the project drops the roles path, which
-	// is exactly what store.RecordProject does when handed none.
-	if err := store.RecordProject(f.cacheDir, f.reqPath, f.downloadPath, ""); err != nil {
+	// is exactly what store.RecordProject does when an install hands it none.
+	legacy := store.ProjectRun{RequirementsFile: f.reqPath, CollectionsPath: f.downloadPath, Installs: true}
+	if err := store.RecordProject(f.cacheDir, legacy); err != nil {
 		t.Fatalf("RecordProject: %v", err)
 	}
 	mustCleanup(t, f.gitFixture)
@@ -964,6 +966,218 @@ func TestRoleInstallLineNamesTheVersion(t *testing.T) {
 	} {
 		if !printer.hasLineContaining(want) {
 			t.Fatalf("install report lacks %q:\n%v", want, printer.snapshot())
+		}
+	}
+}
+
+// TestRoleUnquotedVersionLocksAsWritten pins that an unquoted version: 1.10
+// locks the tag 1.10, so quoting it later still matches galaxy.lock under
+// --frozen, where the lock once recorded 1.1 and the frozen run exited 6.
+func TestRoleUnquotedVersionLocksAsWritten(t *testing.T) {
+	t.Parallel()
+	f := newRoleFixture(t)
+	c1, c2 := fakeCommit("tagged-1.1"), fakeCommit("tagged-1.10")
+	repo := &fakeGitRepo{refs: map[string]string{"HEAD": c2, "refs/heads/main": c2, "refs/tags/1.1": c1, "refs/tags/1.10": c2}}
+	for _, c := range []string{c1, c2} {
+		repo.addRole(c, fakeGitRole{roleName: "tagged", files: map[string]string{"COMMIT": c + "\n"}})
+	}
+	f.git.add("https://github.com/acme/ansible-role-tagged", repo)
+	f.galaxy.AddRole("acme", "tagged", "acme", "ansible-role-tagged", "main", []fakegalaxy.RoleVersion{{Name: "1.1"}, {Name: "1.10"}})
+
+	f.writeRequirements(t, "roles:\n  - src: acme.tagged\n    version: 1.10\n")
+	entry := findLockRole(t, f.lockfile(t), "acme.tagged")
+	if entry.Version != "1.10" || entry.Ref != "refs/tags/1.10" || entry.Commit != c2 {
+		t.Fatalf("locked role = %+v, want version 1.10 at refs/tags/1.10", entry)
+	}
+	f.writeRequirements(t, "roles:\n  - src: acme.tagged\n    version: \"1.10\"\n")
+	f.cfg.Frozen = true
+	f.mustInstall(t)
+	assertFileContains(t, filepath.Join(f.rolePath("acme.tagged"), "COMMIT"), c2)
+}
+
+// assertLockedRole fails unless lf holds want, field for field, under its
+// name.
+func assertLockedRole(t *testing.T, lf *lockfile.File, want lockfile.RoleEntry) {
+	t.Helper()
+	if got := findLockRole(t, lf, want.Name); fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
+		t.Fatalf("role entry %s = %+v, want %+v", want.Name, got, want)
+	}
+}
+
+// TestRoleRefreshLabelsAMovedHEADWithItsBranch pins that lock --refresh of a
+// role taken at HEAD, once HEAD moved, labels the new commit with the branch
+// HEAD points at, as a fresh lock does, in the lockfile, cache and install.
+func TestRoleRefreshLabelsAMovedHEADWithItsBranch(t *testing.T) {
+	t.Parallel()
+	f := newRoleFixture(t)
+	f.writeRequirements(t, "roles:\n  - src: git+"+roleAppURL+"\n    name: app\n")
+	assertLockedRole(t, f.lockfile(t), lockfile.RoleEntry{
+		Name: "app", Type: lockfile.RoleTypeGit, Version: "main", Source: roleAppURL, Ref: "HEAD", Commit: fakeCommit("role-app-1"),
+		Deps: []string{"base"},
+	})
+
+	moved := fakeCommit("role-app-2")
+	f.git.repos[roleAppURL].refs["HEAD"] = moved
+	f.git.repos[roleAppURL].refs[roleMainRef] = moved
+	f.cfg.Refresh = true
+	assertLockedRole(t, f.lockfile(t), lockfile.RoleEntry{
+		Name: "app", Type: lockfile.RoleTypeGit, Version: "main", Source: roleAppURL, Ref: "HEAD", Commit: moved,
+	})
+	locator := gitsource.Locator{URL: roleAppURL, Commit: moved}.String()
+	assertArtifactFilePresent(t, f.cacheDir, locator, helpers.RoleArtifactFilename("app", "main"))
+
+	f.cfg.Refresh = false
+	f.mustInstall(t)
+	assertFileContains(t, filepath.Join(f.rolePath("app"), "meta", ".galaxy_install_info"), "version: main")
+}
+
+// TestRoleRefreshRelabelsAPinRecordedAsHEAD pins that lock --refresh with
+// HEAD unmoved replaces a pin and artifact recorded under the label HEAD by
+// the branch's, then replays that pin on one advertisement and no fetch.
+func TestRoleRefreshRelabelsAPinRecordedAsHEAD(t *testing.T) {
+	t.Parallel()
+	f := newRoleFixture(t)
+	f.writeRequirements(t, "roles:\n  - src: git+"+roleAppURL+"\n    name: app\n")
+	f.lockfile(t)
+	locator := gitsource.Locator{URL: roleAppURL, Commit: fakeCommit("role-app-1")}.String()
+	built, err := os.ReadFile(roleArtifactPath(f, locator, "app", "main"))
+	if err != nil {
+		t.Fatalf("read cached artifact: %v", err)
+	}
+	//nolint:gosec // path is built from this test's own temp dirs.
+	if err := os.WriteFile(roleArtifactPath(f, locator, "app", "HEAD"), built, 0o600); err != nil {
+		t.Fatalf("write the HEAD-labeled artifact: %v", err)
+	}
+	pinKey := gitsource.PinKey(roleAppURL, "HEAD", "")
+	mutateStoreSnapshot(t, f.gitFixture, func(st *store.Store) {
+		pin, ok := st.GetRolePin(pinKey)
+		if !ok {
+			t.Fatalf("no git role pin recorded under %q", pinKey)
+		}
+		pin.Version = "HEAD"
+		st.SetRolePin(pinKey, pin)
+	})
+
+	f.cfg.Refresh = true
+	want := lockfile.RoleEntry{
+		Name: "app", Type: lockfile.RoleTypeGit, Version: "main", Source: roleAppURL, Ref: "HEAD", Commit: fakeCommit("role-app-1"),
+		Deps: []string{"base"},
+	}
+	assertLockedRole(t, f.lockfile(t), want)
+	f.git.resetCounts()
+	before := f.git.roleAcquireCount()
+	assertLockedRole(t, f.lockfile(t), want)
+	if adv, _ := f.git.counts(); adv != 2 || f.git.roleAcquireCount() != before {
+		t.Fatalf("relabeled pin: advertises=%d role acquires=%d, want 2 (app, base) and 0", adv, f.git.roleAcquireCount()-before)
+	}
+}
+
+// TestGalaxyRoleRefreshRewritesAChangedPin pins that a Galaxy pin whose
+// answer changed is rewritten: once --refresh installs a newer tag, a plain
+// install replays that tag's pin, with no v1 request and no fetch.
+func TestGalaxyRoleRefreshRewritesAChangedPin(t *testing.T) {
+	t.Parallel()
+	f := newGalaxyRoleFixture(t)
+	f.writeRequirements(t, "roles:\n  - geerlingguy.docker\n")
+	f.mustInstall(t)
+
+	newer := fakeCommit("docker-4")
+	repo := f.git.repos[galaxyRoleURL]
+	repo.refs["refs/tags/1.11.0"] = newer
+	repo.addRole(newer, fakeGitRole{roleName: "docker", files: map[string]string{"COMMIT": newer + "\n"}})
+	f.galaxy.AddRole("geerlingguy", "docker", "geerlingguy", "ansible-role-docker", "master", []fakegalaxy.RoleVersion{
+		{Name: "1.0.0"}, {Name: "1.10.0", CommitSHA: fakeCommit("docker-3")}, {Name: "1.9.0"}, {Name: "1.11.0", CommitSHA: newer},
+	})
+	f.cfg.Refresh = true
+	f.mustInstall(t)
+	installed := filepath.Join(f.rolePath("geerlingguy.docker"), "COMMIT")
+	assertFileContains(t, installed, newer)
+
+	f.cfg.Refresh = false
+	f.galaxy.ResetCounts()
+	before := f.git.roleAcquireCount()
+	f.mustInstall(t)
+	if f.galaxy.Total() != 0 || f.git.roleAcquireCount() != before {
+		t.Fatalf("install after the refresh reached the network: galaxy=%d role acquires=%d",
+			f.galaxy.Total(), f.git.roleAcquireCount()-before)
+	}
+	assertFileContains(t, installed, newer)
+	pin, ok := loadStoreSnapshot(t, f.cfg, f.runtime).GetRolePin("galaxy\ngeerlingguy.docker\n")
+	if !ok || pin.Version != "1.11.0" || pin.Ref != "refs/tags/1.11.0" || pin.Commit != newer {
+		t.Fatalf("Galaxy pin after the refresh = %+v (recorded: %t), want version 1.11.0 at refs/tags/1.11.0, commit %s",
+			pin, ok, newer)
+	}
+}
+
+// galaxyRolePinFetchedAt returns when the Galaxy pin under key was last
+// written, failing the test when none is recorded.
+func galaxyRolePinFetchedAt(t *testing.T, f *roleFixture, key string) time.Time {
+	t.Helper()
+	pin, ok := loadStoreSnapshot(t, f.cfg, f.runtime).GetRolePin(key)
+	if !ok {
+		t.Fatalf("no Galaxy role pin recorded under %q", key)
+	}
+	return pin.FetchedAt
+}
+
+// TestGalaxyRoleReplayKeepsItsPin pins that a rerun replaying a Galaxy
+// role's pin leaves the pin as written: an idle install beside a collection
+// skips its snapshot save, and a warm, which always saves, keeps FetchedAt.
+func TestGalaxyRoleReplayKeepsItsPin(t *testing.T) {
+	t.Parallel()
+	f := newGalaxyRoleFixture(t)
+	f.writeRequirements(t, "collections:\n  - acme.lib\nroles:\n  - geerlingguy.docker\n")
+	const key = "galaxy\ngeerlingguy.docker\n"
+	f.mustInstall(t)
+	stamp := reloadLastSnapshot(t, f.cacheDir)
+	written := galaxyRolePinFetchedAt(t, f, key)
+
+	f.mustInstall(t)
+	if got := reloadLastSnapshot(t, f.cacheDir); !got.Equal(stamp) {
+		t.Fatalf("LastSnapshot after an idle rerun = %v, want unchanged %v", got, stamp)
+	}
+	if err := collections.Warm(context.Background(), f.cfg, f.runtime); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+	if got := galaxyRolePinFetchedAt(t, f, key); !got.Equal(written) {
+		t.Fatalf("Galaxy pin FetchedAt after a warm = %v, want unchanged %v", got, written)
+	}
+
+	// Positive control: another version is another pin, and its run saves.
+	f.writeRequirements(t, "collections:\n  - acme.lib\nroles:\n  - src: geerlingguy.docker\n    version: 1.9.0\n")
+	f.mustInstall(t)
+	if got := reloadLastSnapshot(t, f.cacheDir); !got.After(stamp) {
+		t.Fatalf("LastSnapshot after a version change = %v, want after %v", got, stamp)
+	}
+	galaxyRolePinFetchedAt(t, f, "galaxy\ngeerlingguy.docker\n1.9.0")
+}
+
+// TestRoleNoCacheRefreshReadsNoPin is TestGitNoCacheRefreshReadsNoPin for a
+// git role and a Galaxy role's repository: lock --no-cache --refresh fetches
+// both, where plain --refresh keeps each pin on one advertisement.
+func TestRoleNoCacheRefreshReadsNoPin(t *testing.T) {
+	t.Parallel()
+	f := newGalaxyRoleFixture(t)
+	f.writeRequirements(t, "roles:\n  - geerlingguy.docker\n  - src: git+"+roleBaseURL+"\n    name: base\n")
+	f.mustInstall(t)
+	for _, tc := range []struct {
+		flags                string
+		noCache, refresh     bool
+		advertises, acquires int
+	}{
+		{flags: "--refresh", refresh: true, advertises: 2},
+		{flags: "--no-cache", noCache: true, acquires: 2},
+		{flags: "--no-cache --refresh", noCache: true, refresh: true, acquires: 2},
+	} {
+		f.cfg.NoCache, f.cfg.Refresh = tc.noCache, tc.refresh
+		f.git.resetCounts()
+		before := f.git.roleAcquireCount()
+		lf := f.lockfile(t)
+		findLockRole(t, lf, "geerlingguy.docker")
+		findLockRole(t, lf, "base")
+		if adv, _ := f.git.counts(); adv != tc.advertises || f.git.roleAcquireCount()-before != tc.acquires {
+			t.Fatalf("lock %s on unmoved refs: advertises=%d role acquires=%d, want %d and %d",
+				tc.flags, adv, f.git.roleAcquireCount()-before, tc.advertises, tc.acquires)
 		}
 	}
 }

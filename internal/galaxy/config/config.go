@@ -1,6 +1,6 @@
 // Package config resolves one *Config per run from flags, the environment,
 // galaxy.toml and ansible.cfg; BuildCollectionConfig alone decides precedence.
-// It makes no network request, and every credential it yields is a Secret.
+// It makes no network request, and every secret it yields is a Secret.
 package config
 
 import (
@@ -55,7 +55,12 @@ type Config struct {
 	// URLCredentials holds the GO_GALAXY_URL_* origin-bound credentials in list
 	// order, already validated by loadURLCredentials; nil when none is declared.
 	URLCredentials []URLCredential
-	S3Cache        S3CacheConfig
+	// RefreshCollections and RefreshRoles are lock's --collection and --role
+	// names, trimmed, sorted and unique; set, --refresh moves only them and
+	// what they reach. Only the lock command registers the flags.
+	RefreshCollections []string
+	RefreshRoles       []string
+	S3Cache            S3CacheConfig
 	// Signature is this run's resolved signature verification surface: the
 	// keyring location, how many signatures must verify, which failure
 	// statuses are tolerated, and whether verification is switched off.
@@ -74,8 +79,8 @@ type Config struct {
 	ClearCache      bool
 	Offline         bool
 	Frozen          bool
-	// Check makes lock compare its fresh resolution with the lockfile on disk
-	// instead of writing it; only the lock command registers the flag.
+	// Check makes lock compare the lockfile it would write with the one on
+	// disk instead of writing it; only the lock command registers the flag.
 	Check                      bool
 	AnsibleCollectionsPathUsed bool
 	AnsibleRolesPathUsed       bool
@@ -87,6 +92,11 @@ type Config struct {
 	// AnsibleServerEnvUsed reports that the ansible-side server came from
 	// ANSIBLE_GALAXY_SERVER, so debug output does not credit the file.
 	AnsibleServerEnvUsed bool
+	// AnsibleServerListUsed reports that [galaxy] server_list or, with
+	// AnsibleServerListEnvUsed, ANSIBLE_GALAXY_SERVER_LIST decided Servers;
+	// resolveServers then clears AnsibleServerUsed and AnsibleServerEnvUsed.
+	AnsibleServerListUsed    bool
+	AnsibleServerListEnvUsed bool
 }
 
 // IsNoCache reports whether cache reads and writes are disabled.
@@ -164,20 +174,32 @@ func BuildCollectionConfig(c *cli.Command) (*Config, error) {
 		return nil, err
 	}
 
-	// Last, so every failure above keeps its precedence. cleanup mounts no
-	// --offline, so it reads false there and cleanup is never refused.
-	if err := checkS3CacheOffline(cfg); err != nil {
+	// Last, so every failure above keeps its precedence.
+	if err := checkFlagCombinations(cfg, c); err != nil {
 		return nil, err
 	}
 
 	return cfg, nil
 }
 
+// checkFlagCombinations refuses an S3 cache under --offline, then reads lock's
+// --collection and --role. cleanup mounts no --offline and only lock mounts the
+// selection, so every other command passes both.
+func checkFlagCombinations(cfg *Config, c *cli.Command) error {
+	if err := checkS3CacheOffline(cfg); err != nil {
+		return err
+	}
+	return applyRefreshSelection(cfg, c)
+}
+
 // newConfigWithProject reads the flags, then galaxy.toml ahead of --timeout:
 // a file that does not decode, breaks the schema or names an unset variable
 // fails before any other source is read, since every layer may draw on it.
 func newConfigWithProject(c *cli.Command) (*Config, projectSettings, error) {
-	cfg := newConfigFromCLI(c)
+	cfg, err := newConfigFromCLI(c)
+	if err != nil {
+		return nil, projectSettings{}, err
+	}
 	project, err := loadProjectSettings(cfg.RequirementsFile)
 	if err != nil {
 		return nil, projectSettings{}, err
@@ -190,7 +212,9 @@ func newConfigWithProject(c *cli.Command) (*Config, projectSettings, error) {
 	return cfg, project, nil
 }
 
-func newConfigFromCLI(c *cli.Command) *Config {
+// newConfigFromCLI reads the flags into a Config; its one refusal is a set
+// requirements path RequirementsPath rejects by name, before any file is read.
+func newConfigFromCLI(c *cli.Command) (*Config, error) {
 	cfg := &Config{
 		DownloadWorkers: c.Int("download-workers"),
 		LockFile:        c.String("lock-file"),
@@ -208,7 +232,10 @@ func newConfigFromCLI(c *cli.Command) *Config {
 	}
 	// Discovery may decline ./galaxy.toml with a warning; queued first, ahead
 	// of every later warning, because picking the file is the run's first event.
-	requirementsPath, requirementsWarning := RequirementsPath(c)
+	requirementsPath, requirementsWarning, err := RequirementsPath(c)
+	if err != nil {
+		return nil, err
+	}
 	cfg.RequirementsFile = requirementsPath
 	if requirementsWarning != "" {
 		cfg.Warnings = append(cfg.Warnings, requirementsWarning)
@@ -222,7 +249,7 @@ func newConfigFromCLI(c *cli.Command) *Config {
 	}
 	cfg.Verbose = c.Bool("verbose")
 	cfg.Quiet = !cfg.Verbose && c.Bool("quiet")
-	return cfg
+	return cfg, nil
 }
 
 // applyTimeout parses --timeout before ansible.cfg is loaded, so a bad flag is
@@ -388,6 +415,11 @@ func parseTimeout(raw string) (time.Duration, error) {
 func loadAnsibleConfigFromCLI(c *cli.Command) (ansibleConfig, string, []string, error) {
 	if c.IsSet("ansible-config") {
 		path := c.String("ansible-config")
+		// Cleaned as text, as $ANSIBLE_CONFIG is, so the file read and the
+		// directory its relative paths resolve under stay one place.
+		if path != "" {
+			path = filepath.Clean(path)
+		}
 		cfg, loadedPath, err := loadAnsibleConfig(path)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -415,14 +447,18 @@ func loadAnsibleConfigFromCLI(c *cli.Command) (ansibleConfig, string, []string, 
 	return cfg, loadedPath, warnings, nil
 }
 
-// maxAnsibleConfigCandidates bounds the discovery candidate list: env var,
-// cwd, home, and the system-wide path.
-const maxAnsibleConfigCandidates = 4
+// maxAnsibleConfigCandidates bounds the candidate list $ANSIBLE_CONFIG falls
+// through to: cwd, home, and the system-wide path.
+const maxAnsibleConfigCandidates = 3
 
-// cwdAnsibleCfgName is the current-directory candidate, kept relative
-// exactly as ansible's own discovery keeps it: it resolves against the
-// process's working directory at open time rather than at discovery time.
-const cwdAnsibleCfgName = "ansible.cfg"
+// ansibleCfgName is the file name discovery looks for in the working
+// directory, and inside a directory $ANSIBLE_CONFIG names.
+const ansibleCfgName = "ansible.cfg"
+
+// cwdAnsibleCfgName is the current-directory candidate, kept relative so
+// messages name it as ./ansible.cfg; ansibleConfigDir still resolves the
+// relative paths it holds under the absolute form of its directory.
+const cwdAnsibleCfgName = ansibleCfgName
 
 // worldWritablePerm is the permission bit that makes a directory writable by
 // any principal on the machine. A directory carrying it cannot be trusted to
@@ -433,11 +469,17 @@ const worldWritablePerm = 0o002
 // search order, or "", plus discovery warnings; like ansible it skips
 // ./ansible.cfg when the current directory is world-writable.
 func discoverAnsibleConfigPath() (string, []string) {
+	// A value empty before or after expansion stays skipped: ansible would read
+	// ./ansible.cfg for it, even in the world-writable directory cwdCandidate declines.
+	if envPath := helpers.ExpandAnsiblePath(os.Getenv("ANSIBLE_CONFIG")); envPath != "" {
+		// A found $ANSIBLE_CONFIG wins before the cwd is judged, as in ansible:
+		// the world-writable warning is for a run the skip can change.
+		if path := resolveAnsibleConfigEnv(envPath); fileExists(path) {
+			return path, nil
+		}
+	}
 	var warnings []string
 	candidates := make([]string, 0, maxAnsibleConfigCandidates)
-	if envPath := os.Getenv("ANSIBLE_CONFIG"); envPath != "" {
-		candidates = append(candidates, envPath)
-	}
 	cwdPath, cwdWarning := cwdCandidate()
 	if cwdPath != "" {
 		candidates = append(candidates, cwdPath)
@@ -497,10 +539,15 @@ func applyAnsibleConfig(cfg *Config, c *cli.Command, ansibleConfig ansibleConfig
 	if ansiblePath != "" {
 		cfg.AnsibleConfigPath = ansiblePath
 	}
+	cfgDir := ansibleConfigDir(ansiblePath)
 	cfg.AnsibleSignatureKeys = ansibleConfig.Galaxy.SignatureKeys
-	cfg.DownloadPath, cfg.AnsibleCollectionsPathUsed = pickConfigValue(c, "download-path", ansibleConfig.Defaults.CollectionsPath)
-	cfg.RolesPath, cfg.AnsibleRolesPathUsed = pickConfigValue(c, "roles-path", ansibleConfig.Defaults.RolesPath)
-	cfg.CacheDir, cfg.AnsibleCacheDirUsed = pickConfigValue(c, "cache-dir", ansibleConfig.Galaxy.CacheDir)
+	collectionsPath, collectionsFromFile := pickConfigValue(c, "download-path", ansibleConfig.Defaults.CollectionsPath)
+	rolesPath, rolesFromFile := pickConfigValue(c, "roles-path", ansibleConfig.Defaults.RolesPath)
+	cacheDir, cacheDirFromFile := pickConfigValue(c, "cache-dir", ansibleConfig.Galaxy.CacheDir)
+	cfg.CacheDir = pathResolver(cacheDirFromFile, cfgDir)(cacheDir)
+	cfg.AnsibleCollectionsPathUsed = collectionsFromFile
+	cfg.AnsibleRolesPathUsed = rolesFromFile
+	cfg.AnsibleCacheDirUsed = cacheDirFromFile
 	serverValue, serverFromEnv := ansibleGalaxyServer(ansibleConfig.Galaxy.Server)
 	cfg.Server, cfg.AnsibleServerUsed = pickConfigValue(c, "server", serverValue)
 	cfg.AnsibleServerEnvUsed = cfg.AnsibleServerUsed && serverFromEnv
@@ -508,27 +555,38 @@ func applyAnsibleConfig(cfg *Config, c *cli.Command, ansibleConfig ansibleConfig
 	// collections_path is a ":"-separated search list in ansible: the first
 	// entry is kept, whichever source resolved it, and a dropped entry warns.
 	var warning string
-	cfg.DownloadPath, warning = firstSearchPathEntry("collections_path", cfg.DownloadPath)
+	cfg.DownloadPath, warning = firstSearchPathEntry("collections_path", collectionsPath, pathResolver(collectionsFromFile, cfgDir))
 	if warning != "" {
 		cfg.Warnings = append(cfg.Warnings, warning)
 	}
 	// roles_path gets the same treatment, its warnings queued on RoleWarnings
 	// so a run without roles never hears them.
-	cfg.RolesPath, warning = firstSearchPathEntry("roles_path", cfg.RolesPath)
+	cfg.RolesPath, warning = firstSearchPathEntry("roles_path", rolesPath, pathResolver(rolesFromFile, cfgDir))
 	if warning != "" {
 		cfg.RoleWarnings = append(cfg.RoleWarnings, warning)
 	}
-	if cfg.RolesPath != "" && filepath.Clean(cfg.RolesPath) == filepath.Clean(cfg.DownloadPath) {
+	if cfg.RolesPath != "" && canonicalPath(cfg.RolesPath) == canonicalPath(cfg.DownloadPath) {
 		cfg.RoleWarnings = append(cfg.RoleWarnings,
 			fmt.Sprintf("roles_path and collections_path are the same directory %q; roles install beside ansible_collections", cfg.RolesPath))
 	}
 }
 
+// pathResolver returns how a path setting's value resolves: one read from
+// ansible.cfg as ansible resolves it under cfgDir, any other as the flag
+// reports it, which an ANSIBLE_* source has already expanded.
+func pathResolver(fromFile bool, cfgDir string) func(string) string {
+	if !fromFile {
+		return func(path string) string { return path }
+	}
+	return func(path string) string { return resolveAnsibleConfigPath(path, cfgDir) }
+}
+
 // firstSearchPathEntry keeps the first entry of a ":"-separated search path,
-// returning a warning naming setting when others were dropped, for the caller
-// to queue on Warnings or RoleWarnings.
-func firstSearchPathEntry(setting, value string) (string, string) {
+// passed through resolve, and returns a warning naming setting when others
+// were dropped, for the caller to queue on Warnings or RoleWarnings.
+func firstSearchPathEntry(setting, value string, resolve func(string) string) (string, string) {
 	first, rest := splitSearchPath(value)
+	first = resolve(first)
 	if len(rest) == 0 {
 		return first, ""
 	}
@@ -574,7 +632,7 @@ func pickConfigValue(c *cli.Command, flag, ansibleValue string) (string, bool) {
 }
 
 // The ansible.cfg keys read here, their ANSIBLE_* environment spellings, the
-// discovery order and the galaxy.toml layer are tabulated in docs/configuration.md.
+// discovery order and the galaxy.toml layer are tabulated in docs/reference/configuration.md.
 
 // loadAnsibleConfig loads and parses ansible.cfg. Absence stays a bare
 // fs.ErrNotExist for the caller to judge; any other open, read or scan

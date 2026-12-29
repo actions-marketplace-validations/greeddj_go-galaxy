@@ -23,9 +23,14 @@ import (
 const (
 	fixtureRepo   = "acme"
 	fixtureBranch = "main"
+	// unknownCommit is a well-formed commit hash no fixture repository holds.
+	unknownCommit = "0123456789abcdef0123456789abcdef01234567"
 	// abortAfter bounds a request a fault is expected to block: long enough
 	// for a loopback exchange to reach the fault, short enough for the suite.
 	abortAfter = 2 * time.Second
+	// exchangeBound bounds an exchange expected to finish. A slow machine only
+	// makes that exchange slower, so the bound is generous.
+	exchangeBound = 10 * time.Second
 )
 
 // fixture is one repository on a fresh server: two commits on main, HEAD
@@ -54,7 +59,7 @@ func newFixture(t *testing.T) fixture {
 // clone runs the stock go-git client against url into memory storage.
 func clone(t *testing.T, url string, opts git.CloneOptions) (*git.Repository, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), abortAfter)
+	ctx, cancel := context.WithTimeout(t.Context(), exchangeBound)
 	defer cancel()
 	opts.URL = url
 	return git.CloneContext(ctx, memory.NewStorage(), nil, &opts)
@@ -324,7 +329,7 @@ func fetchSHA(t *testing.T, url string, sha plumbing.Hash) (*memory.Storage, err
 	t.Helper()
 	st := memory.NewStorage()
 	remote := git.NewRemote(st, &config.RemoteConfig{Name: "origin", URLs: []string{url}})
-	ctx, cancel := context.WithTimeout(t.Context(), abortAfter)
+	ctx, cancel := context.WithTimeout(t.Context(), exchangeBound)
 	defer cancel()
 	spec := config.RefSpec(sha.String() + ":refs/heads/pinned")
 	return st, remote.FetchContext(ctx, &git.FetchOptions{RefSpecs: []config.RefSpec{spec}, Tags: git.NoTags})
@@ -363,7 +368,7 @@ func exactSHACases() []exactSHACase {
 			// Reachability is judged by the server: a hash it never saw is
 			// answered with an ERR line.
 			name:      "unknown commit refused",
-			pick:      func(fixture) plumbing.Hash { return plumbing.NewHash("0123456789abcdef0123456789abcdef01234567") },
+			pick:      func(fixture) plumbing.Hash { return plumbing.NewHash(unknownCommit) },
 			caps:      Capabilities{AllowReachableSHA1: true},
 			wantError: true,
 		},
@@ -526,7 +531,7 @@ func TestServeCommitFaultShipsAnotherCommit(t *testing.T) {
 	f.srv.Fail(EndpointUploadPack, fixtureRepo, Fault{ServeCommit: stranger, Count: 1})
 
 	st := memory.NewStorage()
-	ctx, cancel := context.WithTimeout(t.Context(), abortAfter)
+	ctx, cancel := context.WithTimeout(t.Context(), exchangeBound)
 	defer cancel()
 	opts := branchOpts(0)
 	opts.URL = f.srv.RepoURL(fixtureRepo)

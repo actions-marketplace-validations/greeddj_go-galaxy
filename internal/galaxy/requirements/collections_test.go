@@ -3,6 +3,7 @@ package requirements
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -106,19 +107,13 @@ func parseCollectionsAcceptedCases() []parseCollectionsAcceptedCase {
 }
 
 // signatureShapeAcceptedCases is the positive control for the signatures:
-// refusals: an empty, absent or blank value, a single string, and exactly
+// refusals: an empty list, blank sources, a single string, and exactly
 // helpers.MaxSignaturesPerCollection sources must all be accepted.
 func signatureShapeAcceptedCases() []parseCollectionsAcceptedCase {
 	return []parseCollectionsAcceptedCase{
 		{
 			name:   "signatures empty list",
 			input:  "- name: ns.name\n  signatures: []\n",
-			source: "https://default",
-			check:  checkAcceptedNoSignatures,
-		},
-		{
-			name:   "signatures absent",
-			input:  "- name: ns.name\n  signatures:\n",
 			source: "https://default",
 			check:  checkAcceptedNoSignatures,
 		},
@@ -306,26 +301,30 @@ func TestParseCollectionsRejectedCases(t *testing.T) {
 			if tc.mustNotContain != "" && strings.Contains(err.Error(), tc.mustNotContain) {
 				t.Fatalf("error must not echo the rejected source's credential, got %v", err)
 			}
+			if tc.mustContain != "" && !strings.Contains(err.Error(), tc.mustContain) {
+				t.Fatalf("error must quote %s, got %v", tc.mustContain, err)
+			}
 		})
 	}
 }
 
 // parseCollectionsRejectedCase is one row of TestParseCollectionsRejectedCases.
-// An empty mustNotContain skips the substring check, which only the
-// credential-bearing rows need.
+// An empty mustNotContain skips the credential check; a set mustContain names
+// the text the refusal must quote, which tells the arm that refused apart.
 type parseCollectionsRejectedCase struct {
 	wantErr        error
 	name           string
 	input          string
 	source         string
 	mustNotContain string
+	mustContain    string
 }
 
 // parseCollectionsRejectedCases enumerates the shapes Parse refuses: bad
 // formats, a scalar collections value, namespace/name conflicts, and a
 // credential-bearing source: in both entry shapes.
 func parseCollectionsRejectedCases() []parseCollectionsRejectedCase {
-	return append([]parseCollectionsRejectedCase{
+	return append(append([]parseCollectionsRejectedCase{
 		{
 			name:    "unsupported format",
 			input:   "foo: bar\n",
@@ -373,8 +372,8 @@ func parseCollectionsRejectedCases() []parseCollectionsRejectedCase {
 			mustNotContain: "tok3n-must-not-leak",
 		},
 		{
-			// A missing name echoes the raw entry in its error, so the userinfo
-			// check must run first or the entry would leak its credential.
+			// The credential checks run before the missing-name refusal, so a nameless
+			// entry with a userinfo source: is refused for the credential.
 			name: "invalid entry does not leak source credential",
 			// #nosec G101 -- test fixture literal, not a real credential
 			input:          "- source: https://user:tok3n-must-not-leak@hub.example/api/\n  version: \"*\"\n",
@@ -382,10 +381,122 @@ func parseCollectionsRejectedCases() []parseCollectionsRejectedCase {
 			wantErr:        helpers.ErrGalaxyServerURLUserinfo,
 			mustNotContain: "tok3n-must-not-leak",
 		},
-	}, signatureSourceRejectedCases()...)
+	}, append(galaxyTypeRejectedCases(), valueEchoRejectedCases()...)...), signatureSourceRejectedCases()...)
 }
 
-// signatureSourceRejectedCases is the signatures: half of the table above:
+// valueEchoRejectedCases is the part of parseCollectionsRejectedCases whose
+// refusal quotes an entry value: a URL in it must lose its userinfo.
+func valueEchoRejectedCases() []parseCollectionsRejectedCase {
+	return append([]parseCollectionsRejectedCase{
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "namespace URL beside a dotted name",
+			input:          "- namespace: https://u:s3cret@h.example/x\n  name: a.b\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrConflictingNamespaceName,
+			mustNotContain: "s3cret",
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "URL name beside a userinfo source",
+			input:          "- name: ssh://u:s3cret@h.example/x\n  source: https://a:b@galaxy.example/\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrGalaxyServerURLUserinfo,
+			mustNotContain: "s3cret",
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "URL type",
+			input:          "- name: acme.app\n  type: https://u:s3cret@h.example/x\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrUnsupportedCollectionType,
+			mustNotContain: "s3cret",
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "URL version on a url entry",
+			input:          "- name: https://dl.example/acme-app-1.0.0.tar.gz\n  version: https://u:s3cret@h.example/x\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrInvalidCollectionVersion,
+			mustNotContain: "s3cret",
+		},
+	}, laterURLEchoRejectedCases()...)
+}
+
+// laterURLEchoRejectedCases quote a value whose credential sits in a second URL,
+// after a prefix or a comma, which helpers.URLForMessage must cut as well.
+func laterURLEchoRejectedCases() []parseCollectionsRejectedCase {
+	return []parseCollectionsRejectedCase{
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "URL after a prefix in a namespace",
+			input:          "- namespace: x/https://u:s3cret@h.example/y\n  name: app\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrInvalidCollectionName,
+			mustNotContain: "s3cret",
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "URL after a comma in a path entry",
+			input:          "- \"/x,https://u:s3cret@h.example/y\"\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrUnsupportedCollectionSource,
+			mustNotContain: "s3cret",
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "URL after a comma in a path name",
+			input:          "- name: \"/x,https://u:s3cret@h.example/y\"\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrUnsupportedCollectionSource,
+			mustNotContain: "s3cret",
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "URL after a comma in a git source",
+			input:          "- name: acme.app\n  source: \"git+https://h.example/r.git,https://u:s3cret@h.example/y\"\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrUnsupportedCollectionSource,
+			mustNotContain: "s3cret",
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:           "URL after a comma in a signature source",
+			input:          "- name: acme.app\n  signatures: [\"/x,https://u:s3cret@h.example/y\"]\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrUnsupportedSignatureSource,
+			mustNotContain: "s3cret",
+		},
+	}
+}
+
+// TestLoadRefusalsNameNoEntryValue pins whole refusal texts: the entry is named
+// by its index, a URL loses its userinfo, and a nameless mapping or a nested
+// list is named by what is missing or by its Go type, never printed.
+func TestLoadRefusalsNameNoEntryValue(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, input, want string
+	}{
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:  "namespace URL",
+			input: "- namespace: https://u:s3cret@h.example/x\n  name: app\n",
+			want:  `collections[0]: invalid collection name: "https://h.example/x"."app" must each match ^[a-z][a-z0-9_]*$`,
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:  "nameless mapping",
+			input: "- namespace: https://u:s3cret@h.example/x\n  extra: https://v:s3cret@h.example/y\n",
+			want:  "collections[0]: invalid collection entry: name is missing or empty",
+		},
+		{ //nolint:gosec // a fixture URL, not a credential
+			name:  "nested list",
+			input: "- - https://u:s3cret@h.example/x\n",
+			want:  "collections[0]: unsupported collection format: a collection entry is a name or a mapping, not a []interface {}",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Parse([]byte(tc.input), "https://default")
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("Parse error = %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// signatureSourceRejectedCases is the signatures: part of parseCollectionsRejectedCases:
 // every row is one way checkSignatureSources refuses a declared value.
 func signatureSourceRejectedCases() []parseCollectionsRejectedCase {
 	return append([]parseCollectionsRejectedCase{
@@ -417,12 +528,20 @@ func signatureSourceRejectedCases() []parseCollectionsRejectedCase {
 			wantErr: helpers.ErrUnsupportedSignatureSource,
 		},
 		{
-			// The same arm one level in: a list carrying a non-string element,
-			// which fmt.Sprint would render as "false" or "0".
+			// The same arm one level in: a list carrying a nested list, which
+			// fmt.Sprint would render as a plausible "[...]" source.
 			name:    "signatures list element that is not a string rejected",
-			input:   "- name: ns.name\n  signatures:\n    - false\n",
+			input:   "- name: ns.name\n  signatures:\n    - [https://sig.example/a.asc]\n",
 			source:  "https://default",
 			wantErr: helpers.ErrUnsupportedSignatureSource,
+		},
+		{
+			// An unquoted false is the text "false", which names no source.
+			name:        "signatures list element false reads as the text false",
+			input:       "- name: ns.name\n  signatures:\n    - false\n",
+			source:      "https://default",
+			wantErr:     helpers.ErrUnsupportedSignatureSource,
+			mustContain: `"false"`,
 		},
 	}, fileSourceRejectedCases()...)
 }
@@ -488,6 +607,46 @@ func tooManySignatureSourcesInput() string {
 	return b.String()
 }
 
+// galaxyTypeRejectedCases is the type: galaxy part of parseCollectionsRejectedCases:
+// the type is folded past the git and url dispatch, so a pointer or URL name is
+// refused as a source rather than inferred as one from the name.
+func galaxyTypeRejectedCases() []parseCollectionsRejectedCase {
+	return []parseCollectionsRejectedCase{
+		{
+			name:    "type galaxy beside a git pointer name",
+			input:   "- name: git+https://h.example/r.git\n  type: galaxy\n",
+			source:  "https://default",
+			wantErr: helpers.ErrUnsupportedCollectionSource,
+		},
+		{
+			name:    "type galaxy beside a url name",
+			input:   "- name: https://h.example/a-b-1.0.0.tar.gz\n  type: galaxy\n",
+			source:  "https://default",
+			wantErr: helpers.ErrUnsupportedCollectionSource,
+		},
+		{
+			name: "type galaxy beside a url name does not leak its userinfo",
+			// #nosec G101 -- test fixture literal, not a real credential
+			input:          "- name: https://u:s3cret@h.example/a-b-1.0.0.tar.gz\n  type: galaxy\n",
+			source:         "https://default",
+			wantErr:        helpers.ErrUnsupportedCollectionSource,
+			mustNotContain: "s3cret",
+		},
+		{
+			name:    "type galaxy with namespace plus dotted name conflict",
+			input:   "- namespace: foo\n  name: acme.app\n  type: galaxy\n",
+			source:  "https://default",
+			wantErr: helpers.ErrConflictingNamespaceName,
+		},
+		{
+			name:    "type galaxy with a name that has no namespace",
+			input:   "- name: app\n  type: galaxy\n",
+			source:  "https://default",
+			wantErr: helpers.ErrInvalidCollectionName,
+		},
+	}
+}
+
 // TestParseCollectionsNullValue pins that ansible's "collections:" and
 // "collections: ~" idioms parse as an empty list, since both decode to nil.
 func TestParseCollectionsNullValue(t *testing.T) {
@@ -509,6 +668,46 @@ func TestParseCollectionsNullValue(t *testing.T) {
 			}
 			if len(collections) != 0 {
 				t.Fatalf("expected 0 collections, got %d", len(collections))
+			}
+		})
+	}
+}
+
+// TestParseCollectionsTypeGalaxyParsesAsAbsentType pins that type: galaxy,
+// in any case and spacing, parses to the same File as the entry without it,
+// with the empty type, for a dotted name and an explicit namespace alike.
+func TestParseCollectionsTypeGalaxyParsesAsAbsentType(t *testing.T) {
+	t.Parallel()
+	const keys = "  version: '>=1.0.0'\n  source: https://hub.example/api/\n" +
+		"  signatures:\n    - https://keys.example/a.asc\n"
+	cases := []struct {
+		name, typed, untyped string
+	}{
+		{name: "dotted name", typed: "- name: acme.app\n  type: galaxy\n", untyped: "- name: acme.app\n"},
+		{name: "dotted name with other keys", typed: "- name: acme.app\n  type: galaxy\n" + keys, untyped: "- name: acme.app\n" + keys},
+		{
+			name:    "explicit namespace",
+			typed:   "- namespace: acme\n  name: app\n  type: galaxy\n",
+			untyped: "- namespace: acme\n  name: app\n",
+		},
+		{name: "mixed case and spacing", typed: "- name: acme.app\n  type: ' Galaxy '\n", untyped: "- name: acme.app\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			typed, err := Parse([]byte(tc.typed), "https://default")
+			if err != nil {
+				t.Fatalf("Parse typed: %v", err)
+			}
+			untyped, err := Parse([]byte(tc.untyped), "https://default")
+			if err != nil {
+				t.Fatalf("Parse untyped: %v", err)
+			}
+			if !reflect.DeepEqual(typed, untyped) {
+				t.Fatalf("typed parses to %#v, untyped to %#v", typed, untyped)
+			}
+			if len(typed.Collections) != 1 || typed.Collections[0].Type != "" {
+				t.Fatalf("collections = %#v, want one entry with the empty type", typed.Collections)
 			}
 		})
 	}

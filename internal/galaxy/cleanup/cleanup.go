@@ -15,11 +15,12 @@ import (
 	"github.com/greeddj/go-galaxy/internal/galaxy/store"
 )
 
-// installedCollection is an installed collection found on disk. Namespace
-// and Name are the walked ansible_collections/<ns>/<name> directory names,
-// never manifest content, so a MANIFEST.json cannot redirect a removal path.
+// installedCollection is an installed collection found on disk. Namespace and
+// Name are the walked directory names, never manifest content, so no manifest
+// redirects a removal; Trusted is whether trustedCopy took it as this tool's.
 type installedCollection struct {
 	Parsed         *semver.Version
+	Deps           map[string]string
 	Key            string
 	FQDN           string
 	Namespace      string
@@ -27,6 +28,7 @@ type installedCollection struct {
 	Version        string
 	InstallPath    string
 	CollectionsDir string
+	Trusted        bool
 }
 
 type cleanupState struct {
@@ -77,12 +79,12 @@ func runCleanup(ctx context.Context, cfg *config.Config, runtime *infra.Infra) e
 // lock and the backend, so this never releases or closes them.
 func cleanupWithState(ctx context.Context, cfg *config.Config, runtime *infra.Infra, state *cleanupState) error {
 	if state.registry == nil || len(state.registry.Projects) == 0 {
-		runtime.Output.Printf("No projects recorded for GC.")
+		runtime.Output.PersistentPrintf("No projects recorded for GC.")
 		return nil
 	}
 	warnIfSnapshotNotPersisted(runtime, state.store)
 
-	reachable, installedByKey, roles, err := buildReachable(runtime, state.registry, state.store)
+	reachable, installedByKey, roles, unseen, err := buildReachable(runtime, state.registry, state.store)
 	if err != nil {
 		return err
 	}
@@ -102,7 +104,7 @@ func cleanupWithState(ctx context.Context, cfg *config.Config, runtime *infra.In
 		return fmt.Errorf("cleanup stopped before sweeping cached artifacts: %w", err)
 	}
 	sweepLegacyArtifacts(ctx, cfg, runtime, state.backend, installedByKey)
-	sweepExtractedStore(ctx, cfg, runtime, state.store, reachable, installedByKey, roles)
+	sweepExtractedStore(ctx, cfg, runtime, state.store, reachable, installedByKey, roles, unseen)
 	return finalizeCleanup(ctx, cfg, runtime, state.backend, state.store, removed)
 }
 

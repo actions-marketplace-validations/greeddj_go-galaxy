@@ -54,17 +54,17 @@ func collectionsBesideRolesError(raw map[string]any, defaultSource string, roles
 
 // shimCollections reshapes a collections array for parseRaw: a string is
 // split into name and constraint, an inline table is held to the closed key
-// set. Any other value passes through so parseRaw refuses it by its own rule.
+// set, a refusal names the index. Any other value is left to parseRaw.
 func shimCollections(value any) (any, error) {
 	list, ok := value.([]any)
 	if !ok {
 		return value, nil
 	}
 	items := make([]any, 0, len(list))
-	for _, item := range list {
+	for i, item := range list {
 		shimmed, err := shimCollectionItem(item)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("collections[%d]: %w", i, err)
 		}
 		items = append(items, shimmed)
 	}
@@ -80,11 +80,6 @@ func shimCollectionItem(item any) (any, error) {
 			return nil, err
 		}
 		return v, nil
-	case []any:
-		// Refused by type alone: the shared %v refusal would print every
-		// string inside the array, a credential-bearing URL included.
-		return nil, fmt.Errorf("%w: a collections entry is a %T, not a string or a table",
-			helpers.ErrUnsupportedCollectionFormat, item)
 	default:
 		return item, nil
 	}
@@ -109,7 +104,7 @@ func splitCollectionSpec(spec string) (any, error) {
 	}
 	if rest[0] != ' ' && rest[0] != '\t' && !strings.ContainsRune(collectionSpecOperators, rune(rest[0])) {
 		return nil, fmt.Errorf("%w: %q: put a space or a version operator between the name and its constraint",
-			helpers.ErrInvalidCollectionName, helpers.TruncateForMessage(spec))
+			helpers.ErrInvalidCollectionName, helpers.ValueForMessage(spec))
 	}
 	constraint := strings.TrimSpace(rest)
 	if err := checkConstraint(name, constraint); err != nil {
@@ -122,7 +117,7 @@ func splitCollectionSpec(spec string) (any, error) {
 // a git pointer, an http(s) URL and a path-shaped value, each judged whole
 // by parseCollectionStringItem in that same order.
 func passesWhole(trimmed string) bool {
-	return trimmed == "" || gitsource.IsPointer(trimmed) || urlsource.IsHTTPURL(trimmed) || looksLikeSourceName(trimmed)
+	return trimmed == "" || gitsource.IsPointer(trimmed) || urlsource.IsHTTPURL(trimmed) || helpers.LooksLikeSourceName(trimmed)
 }
 
 // nameRunLength is the length of the longest prefix of [A-Za-z0-9_.]. Upper
@@ -151,7 +146,7 @@ func checkConstraint(name, constraint string) error {
 	}
 	if _, err := semver.NewConstraint(normalized); err != nil {
 		return fmt.Errorf("%w: %q for %s", helpers.ErrInvalidCollectionConstraint,
-			helpers.TruncateForMessage(constraint), helpers.TruncateForMessage(name))
+			helpers.ValueForMessage(constraint), helpers.ValueForMessage(name))
 	}
 	return nil
 }
@@ -196,13 +191,13 @@ func isGalaxyTable(table map[string]any) bool {
 	}
 	name, _ := table["name"].(string)
 	source, _ := table["source"].(string)
-	return !looksLikeSourceName(name) && !gitsource.IsPointer(source) &&
+	return !helpers.LooksLikeSourceName(name) && !gitsource.IsPointer(source) &&
 		!gitsource.IsLocator(source) && !urlsource.IsLocator(source)
 }
 
 // checkStringKey refuses a scalar key holding a non-string, naming the key
-// and the Go type and never the value: a TOML float 1.0 would otherwise
-// render as "1" and read as a 1.x range.
+// and the Go type and never the value: a TOML float such as 1.10 has already
+// lost the text written.
 func checkStringKey(sentinel error, key string, value any, scalar bool) error {
 	if !scalar {
 		return nil

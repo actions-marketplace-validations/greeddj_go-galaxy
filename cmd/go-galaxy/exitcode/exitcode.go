@@ -143,7 +143,8 @@ func isIntegrityError(err error) bool {
 		// whose manifest names a different identity than the pin, and a url
 		// role's origin serving bytes with a different sha256 than the pin.
 		errors.Is(err, helpers.ErrURLArtifactIdentityMismatch) ||
-		errors.Is(err, helpers.ErrURLArtifactSHA256Mismatch)
+		errors.Is(err, helpers.ErrURLArtifactSHA256Mismatch) ||
+		errors.Is(err, helpers.ErrLockedArtifactIdentityMismatch)
 }
 
 // isSignatureError reports whether err is a signature verdict: the policy was
@@ -178,7 +179,7 @@ func isCacheBusyError(err error) bool {
 func isServerSuppliedURLPolicyError(err error) bool {
 	return errors.Is(err, helpers.ErrDownloadURLUserinfo) ||
 		errors.Is(err, helpers.ErrDownloadURLQuery) ||
-		errors.Is(err, helpers.ErrDownloadURLNotServerArtifact) ||
+		errors.Is(err, helpers.ErrDownloadURLOffServerOrigin) ||
 		errors.Is(err, helpers.ErrMetadataURLUserinfo)
 }
 
@@ -236,7 +237,8 @@ func isArchiveEntryPathError(err error) bool {
 		errors.Is(err, helpers.ErrArchiveEntryEscapesDestination) ||
 		errors.Is(err, helpers.ErrArchiveEntryIsAbsolutePath) ||
 		errors.Is(err, helpers.ErrArchiveEntryHasEmptyName) ||
-		errors.Is(err, helpers.ErrArchiveDuplicateEntry)
+		errors.Is(err, helpers.ErrArchiveDuplicateEntry) ||
+		errors.Is(err, helpers.ErrArchiveEntryShadowsReadyMarker)
 }
 
 // isArchiveBudgetError reports whether err is about how much an archive costs:
@@ -295,8 +297,8 @@ func isTransportError(err error) bool {
 		isRemoteRefusalError(err)
 }
 
-// isRemoteRefusalError reports whether a Galaxy server-list walk or a git
-// remote refused credentials or could not answer: runtime conditions to
+// isRemoteRefusalError reports whether a Galaxy server or a git remote refused
+// credentials, could not be reached or could not answer: runtime conditions to
 // investigate, not configuration to fix.
 func isRemoteRefusalError(err error) bool {
 	return errors.Is(err, helpers.ErrGalaxyAuthFailed) ||
@@ -309,16 +311,27 @@ func isRemoteRefusalError(err error) bool {
 // parsed or turned into a fetchable URL. ErrLatestVersionLookupFailed is also
 // an aggregation headline, so causes joined behind it may classify higher.
 func isMetadataFetchError(err error) bool {
-	return errors.Is(err, helpers.ErrMetadataUnavailable) ||
-		errors.Is(err, helpers.ErrMetadataIsNil) ||
+	return isMetadataDocumentError(err) ||
+		errors.Is(err, helpers.ErrMetadataUnavailable) ||
 		errors.Is(err, helpers.ErrMissingDownloadURL) ||
 		errors.Is(err, helpers.ErrUnsupportedDownloadURLScheme) ||
 		errors.Is(err, helpers.ErrMetadataRequestBuildFailed) ||
-		errors.Is(err, helpers.ErrVersionsPayloadEmpty) ||
-		errors.Is(err, helpers.ErrVersionsPayloadUnsupported) ||
-		errors.Is(err, helpers.ErrVersionsPagingExceeded) ||
 		errors.Is(err, helpers.ErrMetadataFetchDeadline) ||
 		errors.Is(err, helpers.ErrLatestVersionLookupFailed)
+}
+
+// isMetadataDocumentError is the half of isMetadataFetchError about a document
+// that arrived but cannot be used: nil, not JSON, JSON of the wrong shape, or a
+// versions payload that is empty, unsupported or pages past its cap.
+func isMetadataDocumentError(err error) bool {
+	return errors.Is(err, helpers.ErrMetadataIsNil) ||
+		// A skipped API-root web page never reaches here; a version document, a
+		// versions page, a truncated body or a server of web pages alone does.
+		errors.Is(err, helpers.ErrMetadataNotJSON) ||
+		errors.Is(err, helpers.ErrMetadataMalformed) ||
+		errors.Is(err, helpers.ErrVersionsPayloadEmpty) ||
+		errors.Is(err, helpers.ErrVersionsPayloadUnsupported) ||
+		errors.Is(err, helpers.ErrVersionsPagingExceeded)
 }
 
 // isResolutionError reports whether err is a dependency-resolution failure:
@@ -363,15 +376,27 @@ func isUsageError(err error) bool {
 		isSignatureConfigError(err) ||
 		isGitUsageError(err) ||
 		isRoleUsageError(err) ||
-		isURLUsageError(err)
+		isURLUsageError(err) ||
+		isMigrateUsageError(err)
+}
+
+// isMigrateUsageError reports whether migrate refused its -r by name or found
+// something already where galaxy.toml would go; either needs an edit or a move.
+func isMigrateUsageError(err error) bool {
+	return errors.Is(err, helpers.ErrMigrateSourceName) ||
+		errors.Is(err, helpers.ErrProjectFileExists)
 }
 
 // isCommandLineUsageError reports whether go-galaxy, not urfave, refused the
-// positional arguments; a flag urfave cannot parse never reaches here, since
-// handleResult exits ExitUsage for that shape directly.
+// positional arguments or lock's --collection and --role; a flag urfave cannot
+// parse never reaches here, since handleResult exits ExitUsage for it directly.
 func isCommandLineUsageError(err error) bool {
 	return errors.Is(err, helpers.ErrUnexpectedArguments) ||
-		errors.Is(err, helpers.ErrMissingArgument)
+		errors.Is(err, helpers.ErrMissingArgument) ||
+		errors.Is(err, helpers.ErrInvalidRefreshSelection) ||
+		errors.Is(err, helpers.ErrRefreshSelectionWithoutRefresh) ||
+		errors.Is(err, helpers.ErrRefreshSelectionNotLocked) ||
+		errors.Is(err, helpers.ErrRefreshSelectionLockfileUnreadable)
 }
 
 // isRoleUsageError reports whether a roles: entry cannot be used as written,
@@ -482,9 +507,11 @@ func isEnvironmentUsageError(err error) bool {
 
 // isInputFileUsageError reports whether the requirements file or ansible.cfg
 // cannot be used: a missing explicit ansible.cfg, either file unreadable, or
-// requirements not YAML or TOML, not a supported shape, or naming an unset variable.
+// requirements misnamed, not regular, not YAML or TOML, off the schema or naming an unset variable.
 func isInputFileUsageError(err error) bool {
 	return errors.Is(err, helpers.ErrUnsupportedRequirementsFormat) ||
+		errors.Is(err, helpers.ErrRequirementsFileName) ||
+		errors.Is(err, helpers.ErrRequirementsNotRegular) ||
 		errors.Is(err, helpers.ErrRequirementsUnreadable) ||
 		errors.Is(err, helpers.ErrInvalidRequirementsYAML) ||
 		errors.Is(err, helpers.ErrInvalidRequirementsTOML) ||
@@ -495,10 +522,11 @@ func isInputFileUsageError(err error) bool {
 
 // isRecordedStateUsageError reports whether something this program recorded
 // cannot be used as recorded: a newer binary's snapshot schema, or a recorded
-// project's requirements file that fails to load for a reason other than absence.
+// project whose requirements fail to load or are gone from a remaining directory.
 func isRecordedStateUsageError(err error) bool {
 	return errors.Is(err, helpers.ErrUnsupportedSchemaVersion) ||
-		errors.Is(err, helpers.ErrProjectRequirementsUnreadable)
+		errors.Is(err, helpers.ErrProjectRequirementsUnreadable) ||
+		errors.Is(err, helpers.ErrProjectRequirementsMissing)
 }
 
 // isGalaxyServerConfigError reports whether a Galaxy server's configuration
@@ -542,6 +570,7 @@ func isCollectionNameUsageError(err error) bool {
 		errors.Is(err, helpers.ErrInvalidCollectionName) ||
 		errors.Is(err, helpers.ErrInvalidCollectionKey) ||
 		errors.Is(err, helpers.ErrUnsupportedCollectionSource) ||
+		errors.Is(err, helpers.ErrUnknownCollectionSource) ||
 		errors.Is(err, helpers.ErrUnsupportedCollectionType) ||
 		errors.Is(err, helpers.ErrUnsupportedCollectionFormat) ||
 		errors.Is(err, helpers.ErrConflictingNamespaceName)

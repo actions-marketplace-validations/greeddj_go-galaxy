@@ -2,9 +2,12 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/greeddj/go-galaxy/internal/galaxy/helpers"
@@ -15,55 +18,118 @@ import (
 // know, so a field's reader must take its absence as the conservative answer.
 type ProjectRecord struct {
 	LastRun time.Time `json:"last_run"`
-	// RequirementsFile is the absolute path of whichever file was read,
+	// RequirementsFile is the absolute path of the file the latest run loaded,
 	// galaxy.toml included; kept in this one field so an older binary's
 	// cleanup fails closed on it instead of reading the record as stale.
 	RequirementsFile string `json:"requirements_file"`
-	CollectionsPath  string `json:"collections_path"`
-	// RolesPath is the absolute roles directory, or "" when none was
-	// configured; omitempty keeps a collections-only record unchanged, and
-	// cleanup reads an absent path as "do not scan", never as a guess.
+	// CollectionsPath is the absolute collections directory the latest install
+	// used, or "" when no install has recorded one, which cleanup reads as "do
+	// not scan", the project's own .collections and collections included.
+	CollectionsPath string `json:"collections_path"`
+	// RolesPath is the latest install's absolute roles directory, or "" when
+	// none was recorded; omitempty keeps a collections-only record unchanged,
+	// and cleanup reads an absent path as "do not scan", never as a guess.
 	RolesPath string `json:"roles_path,omitempty"`
+	// RequirementsFiles is the latest file and each earlier one rememberedFiles
+	// keeps, sorted. Files reads a record without it as its RequirementsFile,
+	// which an older binary recorded before loading, so it may never have loaded.
+	RequirementsFiles []string `json:"requirements_files,omitempty"`
 }
 
-// ProjectRegistry stores known projects keyed by path.
+// Files returns every requirements file the record remembers, sorted and
+// deduplicated: RequirementsFiles and RequirementsFile together, so a record
+// without the list, or hand-edited out of step with it, loses no file.
+func (r ProjectRecord) Files() []string {
+	files := slices.Clone(r.RequirementsFiles)
+	if r.RequirementsFile != "" {
+		files = append(files, r.RequirementsFile)
+	}
+	slices.Sort(files)
+	return slices.Compact(files)
+}
+
+// ProjectRegistry stores known projects keyed by path. Location is where the
+// backend read it from, for a message that tells the operator which file or
+// object to edit; it is never written.
 type ProjectRegistry struct {
 	Projects map[string]ProjectRecord `json:"projects"`
+	Location string                   `json:"-"`
+}
+
+// ProjectRun is what one run tells the registry: the requirements file it
+// loaded and the install paths as configured, which count only when Installs
+// is set, since install alone writes the trees cleanup scans.
+type ProjectRun struct {
+	RequirementsFile string
+	CollectionsPath  string
+	RolesPath        string
+	Installs         bool
 }
 
 // RecordProject records or updates a project entry in the registry.
-func RecordProject(cacheDir, requirementsFile, downloadPath, rolesPath string) error {
+func RecordProject(cacheDir string, run ProjectRun) error {
 	if cacheDir == "" {
 		return nil
 	}
-	projectPath, record := NewProjectRecord(requirementsFile, downloadPath, rolesPath)
-
 	registry, err := LoadProjectRegistry(cacheDir)
 	if err != nil {
 		return err
 	}
-	// LoadProjectRegistry already returns a non-nil map; this keeps the write
-	// safe without resting on that postcondition.
-	registry.Projects = ensureMap(registry.Projects)
-	registry.Projects[projectPath] = record
+	registry.Record(run)
 	return saveProjectRegistry(cacheDir, registry)
 }
 
+// Record builds this run's entry with NewProjectRecord and folds in what the
+// directory's earlier entry keeps: the files it remembers and, unless run
+// installs, its install paths. Both backends record through it.
+func (r *ProjectRegistry) Record(run ProjectRun) {
+	projectPath, record := NewProjectRecord(run)
+	r.Projects = ensureMap(r.Projects)
+	if previous, ok := r.Projects[projectPath]; ok {
+		record.RequirementsFiles = rememberedFiles(record.RequirementsFile, previous.Files())
+		if !run.Installs {
+			record.CollectionsPath, record.RolesPath = previous.CollectionsPath, previous.RolesPath
+		}
+	}
+	r.Projects[projectPath] = record
+}
+
+// rememberedFiles is latest plus each earlier file still a regular file on
+// this machine, sorted and deduplicated; a Stat failure other than absence
+// keeps the entry, since dropping a file cleanup cannot judge could lose roots.
+func rememberedFiles(latest string, earlier []string) []string {
+	files := []string{latest}
+	for _, path := range earlier {
+		info, err := os.Stat(path)
+		switch {
+		case err == nil && info.Mode().IsRegular():
+			files = append(files, path)
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			files = append(files, path)
+		}
+	}
+	slices.Sort(files)
+	return slices.Compact(files)
+}
+
 // NewProjectRecord builds a run's registry entry, keyed by the directory of the
-// absolute requirements file, with both paths resolved against it by one rule.
-// Both backends build records here, so their registries keep one shape.
-func NewProjectRecord(requirementsFile, downloadPath, rolesPath string) (string, ProjectRecord) {
-	absReq, err := filepath.Abs(requirementsFile)
+// requirements file made absolute by helpers.PhysicalAbs, as the run opened it,
+// with an installing run's paths by installPath. Both backends build records here.
+func NewProjectRecord(run ProjectRun) (string, ProjectRecord) {
+	absReq, err := helpers.PhysicalAbs(run.RequirementsFile)
 	if err != nil {
-		absReq = requirementsFile
+		absReq = run.RequirementsFile
 	}
-	projectPath := filepath.Dir(absReq)
-	return projectPath, ProjectRecord{
-		RequirementsFile: absReq,
-		CollectionsPath:  resolveProjectPath(projectPath, downloadPath),
-		RolesPath:        resolveProjectPath(projectPath, rolesPath),
-		LastRun:          time.Now().UTC(),
+	record := ProjectRecord{
+		RequirementsFile:  absReq,
+		RequirementsFiles: []string{absReq},
+		LastRun:           time.Now().UTC(),
 	}
+	if run.Installs {
+		record.CollectionsPath = installPath(run.CollectionsPath)
+		record.RolesPath = installPath(run.RolesPath)
+	}
+	return filepath.Dir(absReq), record
 }
 
 // LoadProjectRegistry loads cacheDir's registry with Projects never nil. A
@@ -75,7 +141,7 @@ func LoadProjectRegistry(cacheDir string) (*ProjectRegistry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return &ProjectRegistry{Projects: make(map[string]ProjectRecord)}, nil
+			return &ProjectRegistry{Projects: make(map[string]ProjectRecord), Location: path}, nil
 		}
 		return nil, err
 	}
@@ -85,6 +151,7 @@ func LoadProjectRegistry(cacheDir string) (*ProjectRegistry, error) {
 			helpers.ErrCorruptProjectRegistry, path, err)
 	}
 	registry.Projects = ensureMap(registry.Projects)
+	registry.Location = path
 	return &registry, nil
 }
 
@@ -123,14 +190,16 @@ func projectRegistryPath(cacheDir string) string {
 	return filepath.Join(cacheDir, helpers.StoreDBProjects)
 }
 
-// resolveProjectPath joins a relative p under projectPath; an empty p stays
-// empty, so "not configured" survives rather than becoming the project directory.
-func resolveProjectPath(projectPath, p string) string {
-	if p == "" {
-		return ""
-	}
-	if filepath.IsAbs(p) {
+// installPath makes a relative p absolute by helpers.PhysicalAbs, against the
+// physical working directory install opens it in, so cleanup scans that tree;
+// an empty p, or one the working directory cannot resolve, is "".
+func installPath(p string) string {
+	if p == "" || filepath.IsAbs(p) {
 		return p
 	}
-	return filepath.Join(projectPath, p)
+	abs, err := helpers.PhysicalAbs(p)
+	if err != nil {
+		return ""
+	}
+	return abs
 }

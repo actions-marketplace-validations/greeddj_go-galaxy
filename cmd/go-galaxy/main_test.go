@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 	"syscall"
@@ -106,8 +107,8 @@ func handleResultCases() []handleResultCase {
 var errTestUsage = errors.New("flag parse error")
 
 // TestRootCommandDisclosesDefaultCommandAndExitCodes pins that --help says a
-// bare go-galaxy installs and lists every exit class; the rows use the exitcode
-// constants, so renumbering a class without updating the help text fails.
+// bare go-galaxy installs and lists every exit code; the rows come from exitcode,
+// so renumbering a class without updating the help text fails.
 func TestRootCommandDisclosesDefaultCommandAndExitCodes(t *testing.T) {
 	cmd, _ := newRootCommand(nil, io.Discard)
 
@@ -133,7 +134,9 @@ func TestRootCommandDisclosesDefaultCommandAndExitCodes(t *testing.T) {
 		{"Cache contention", exitcode.ExitCacheBusy},
 		{"Persisted cache state is corrupt or oversized", exitcode.ExitCacheCorrupt},
 		{"Signature verification failure", exitcode.ExitSignature},
-		{"Interrupted", exitcode.ExitInterrupt},
+		{"Interrupted: a caught SIGHUP", exitcode.FromSignal(syscall.SIGHUP)},
+		{"Interrupted: a caught SIGINT", exitcode.ExitInterrupt},
+		{"Interrupted: a caught SIGTERM", exitcode.FromSignal(syscall.SIGTERM)},
 	}
 	for _, row := range rows {
 		line := fmt.Sprintf("  %-5d%s", row.code, row.phrase)
@@ -183,14 +186,16 @@ func TestRootCommandRecordsUrfaveUsageReports(t *testing.T) {
 // reports itself, before lock resolves or reads anything.
 func TestLockRefusesTheFrozenFlag(t *testing.T) {
 	var errOut bytes.Buffer
-	cmd, rec := newRootCommand(nil, &errOut)
+	var captured error
+	cmd, rec := newRootCommand(func(err error) { captured = err }, &errOut)
 	cmd.Writer = io.Discard
 
 	runErr := cmd.Run(context.Background(), []string{"go-galaxy", "lock", "--frozen"})
 	if runErr == nil {
 		t.Fatalf("Run() = nil, want a flag-parse error; errOut = %q", errOut.String())
 	}
-	if code, _ := handleResult(runErr, nil, nil, rec.written); code != exitcode.ExitUsage {
+	// An action that ran reports through captured, which main classifies by FromError.
+	if code, _ := handleResult(runErr, captured, nil, rec.written); code != exitcode.ExitUsage {
 		t.Errorf("exit code = %d, want %d", code, exitcode.ExitUsage)
 	}
 	if !strings.Contains(errOut.String()+runErr.Error(), "frozen") {
@@ -252,7 +257,7 @@ func positionalArgumentCases(dir string) ([]positionalArgumentCase, []positional
 	installFlags := []string{"--cache-dir", dir + "/cache", "--dry-run", "-r", missingReq}
 	inspectFlags := []string{"-r", missingReq, "--lock-file", dir + "/galaxy.lock"}
 
-	refused := []positionalArgumentCase{
+	refused := append([]positionalArgumentCase{
 		{
 			name:        "a first word that names no command",
 			args:        append([]string{"collection", "install", "ns.name"}, installFlags...),
@@ -279,8 +284,8 @@ func positionalArgumentCases(dir string) ([]positionalArgumentCase, []positional
 			args:        append([]string{"explain", "ns.a", "ns.b", "ns.c"}, inspectFlags...),
 			wantMessage: `unexpected arguments "ns.b" "ns.c": explain takes one`,
 		},
-	}
-	accepted := []positionalArgumentCase{
+	}, migrateRefusedArgumentCase(missingReq))
+	accepted := append([]positionalArgumentCase{
 		{
 			name:    "install named with none",
 			args:    append([]string{"install"}, installFlags...),
@@ -306,8 +311,29 @@ func positionalArgumentCases(dir string) ([]positionalArgumentCase, []positional
 			args:    append([]string{"hash"}, inspectFlags...),
 			wantErr: os.ErrNotExist,
 		},
-	}
+	}, migrateAcceptedArgumentCase(missingReq))
 	return refused, accepted
+}
+
+// migrateRefusedArgumentCase is migrate's refused row, without the
+// --lock-file the other file commands take, since migrate has none.
+func migrateRefusedArgumentCase(missingReq string) positionalArgumentCase {
+	return positionalArgumentCase{
+		name:        "an argument to migrate",
+		args:        []string{"migrate", "extra", "-r", missingReq},
+		wantMessage: `unexpected arguments "extra": migrate takes none`,
+		notWant:     defaultCommandClause,
+	}
+}
+
+// migrateAcceptedArgumentCase is migrate's accepted row: with no argument it
+// reaches the missing requirements file.
+func migrateAcceptedArgumentCase(missingReq string) positionalArgumentCase {
+	return positionalArgumentCase{
+		name:    "migrate with none",
+		args:    []string{"migrate", "-r", missingReq},
+		wantErr: fs.ErrNotExist,
+	}
 }
 
 // runRootCommand runs a fresh root command over args, since urfave mutates

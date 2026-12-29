@@ -1,6 +1,6 @@
 // Package helpers is the module's shared vocabulary: sentinel errors matched
-// with errors.Is across layers, size caps, cache-key builders and predicates
-// over untrusted values. It imports nothing in this module but internal/safeout.
+// with errors.Is across layers, size caps, cache-key builders, predicates over
+// untrusted values and ansible's path expansion. It imports nothing in this module but internal/safeout.
 package helpers
 
 import "errors"
@@ -44,6 +44,9 @@ var (
 	// ErrArchiveTooManyEntries indicates an archive contains more entries
 	// than ArchiveMaxEntryCount allows.
 	ErrArchiveTooManyEntries = errors.New("archive contains too many entries")
+	// ErrArchiveEntryShadowsReadyMarker indicates an archive whose top level holds a
+	// directory named like the extracted store's ready marker, which would block it.
+	ErrArchiveEntryShadowsReadyMarker = errors.New("archive entry is a directory where the extracted store writes its ready marker")
 	// ErrArchiveDuplicateEntry indicates two archive entries claim one path, found
 	// on disk by the extractor or by name in manifest's archiveScan.claim. Refused,
 	// never last-wins, which would leave the collision undetectable afterwards.
@@ -95,10 +98,14 @@ var (
 	// query string: typically a presigned capability that expires, and a
 	// lockfile is committed, so the URL is refused rather than written.
 	ErrDownloadURLQuery = errors.New("collection download url must not carry a query string")
-	// ErrDownloadURLNotServerArtifact indicates a lockfile download URL off its
-	// server's origin or not ending in the artifact's file name, which could fill
-	// that server's cache slot with another host's bytes.
-	ErrDownloadURLNotServerArtifact = errors.New("collection download url is not its server's own artifact url")
+	// ErrDownloadURLOffServerOrigin indicates a lockfile download URL off its
+	// server's origin, which could fill that server's cache slot with another
+	// host's bytes.
+	ErrDownloadURLOffServerOrigin = errors.New("collection download url is off its server's origin")
+	// ErrLockedArtifactIdentityMismatch reports that the artifact a locked
+	// download URL served names another namespace, name or version in its
+	// MANIFEST.json than the lockfile entry. Integrity class.
+	ErrLockedArtifactIdentityMismatch = errors.New("artifact at a locked download url is not the locked collection")
 	// ErrMetadataURLUserinfo indicates a Galaxy metadata URL (versions_url or
 	// highest_version.href, fresh or replayed from a snapshot) embeds userinfo, with
 	// ErrDownloadURLUserinfo's effect. It classifies alike but names another field.
@@ -107,6 +114,14 @@ var (
 	// from a Galaxy metadata URL. Its text omits the value (*url.Error echoes any
 	// password); it is not ErrMetadataUnavailable, which prepareInstall tolerates.
 	ErrMetadataRequestBuildFailed = errors.New("galaxy metadata url could not be built into a request")
+	// ErrMetadataNotJSON indicates a Galaxy metadata response was not JSON at all.
+	// A server walk skips a web page at an API root but leaves the server only on
+	// a real 404, so web pages alone, like any other such answer, fail the run.
+	ErrMetadataNotJSON = errors.New("galaxy metadata response is not JSON")
+	// ErrMetadataMalformed indicates a Galaxy metadata response was JSON that does
+	// not fit its document: a string where an object belongs, a timestamp that does
+	// not parse. A walk aborts on it; only a 404 or an API root's web page is passed over.
+	ErrMetadataMalformed = errors.New("galaxy metadata response has the wrong shape")
 	// ErrConfigIsNil indicates a nil config was provided.
 	ErrConfigIsNil = errors.New("config is nil")
 	// ErrSHA256Mismatch indicates a checksum mismatch.
@@ -116,13 +131,33 @@ var (
 	// ErrUnsupportedRequirementsFormat indicates the requirements file format is unsupported.
 	ErrUnsupportedRequirementsFormat = errors.New("unsupported requirements file format")
 	// ErrRequirementsUnreadable indicates a requirements file that exists but
-	// cannot be read: permission denied, a directory. Absence stays a bare
+	// cannot be read, such as permission denied. Absence stays a bare
 	// fs.ErrNotExist, which cleanup tells apart from this.
 	ErrRequirementsUnreadable = errors.New("requirements file is unreadable")
+	// ErrRequirementsNotRegular indicates a requirements path that resolves to a
+	// directory, fifo or device. It is refused before any open, since a fifo
+	// would block there, and it is not fs.ErrNotExist, so cleanup aborts on it.
+	ErrRequirementsNotRegular = errors.New("requirements file is not a regular file")
+	// ErrRequirementsFileName indicates a set --requirements-file, or one of its
+	// variables, whose value does not end in .yml, .yaml or .toml, case ignored;
+	// the empty value an exported-empty variable yields is refused alike.
+	ErrRequirementsFileName = errors.New("requirements file name must end in .yml, .yaml or .toml")
 	// ErrInvalidRequirementsYAML indicates a requirements file whose bytes do not
 	// parse as YAML; a document that parses into the wrong shape is
 	// ErrUnsupportedRequirementsFormat or an entry sentinel instead.
 	ErrInvalidRequirementsYAML = errors.New("requirements file is not valid YAML")
+	// ErrMigrateSourceName indicates a migrate -r value that does not end in
+	// .yml or .yaml, case ignored; a .toml name, and "", are refused alike,
+	// since migrate reads a requirements.yml and writes the galaxy.toml.
+	ErrMigrateSourceName = errors.New("migrate reads a requirements file named *.yml or *.yaml")
+	// ErrProjectFileExists indicates something already stands where migrate
+	// would write galaxy.toml: a file, a directory or a symlink, even dangling.
+	// migrate never replaces it, under --dry-run as in a real run.
+	ErrProjectFileExists = errors.New("galaxy.toml already exists")
+	// ErrMigrateRoundTrip indicates the galaxy.toml migrate rendered does not
+	// parse back to the requirements it came from. Nothing is written, and no
+	// exit class claims it: it is a defect of go-galaxy, not of the input.
+	ErrMigrateRoundTrip = errors.New("the migrated galaxy.toml does not read back as the requirements file")
 	// ErrInvalidRequirementsTOML indicates a galaxy.toml whose bytes do not
 	// parse as TOML; a document that parses into the wrong shape is
 	// ErrUnsupportedRequirementsFormat or an entry sentinel instead.
@@ -190,6 +225,10 @@ var (
 	ErrEmptyCollectionName = errors.New("empty collection name")
 	// ErrUnsupportedCollectionSource indicates a collection source is unsupported.
 	ErrUnsupportedCollectionSource = errors.New("unsupported collection source")
+	// ErrUnknownCollectionSource indicates a Galaxy entry's source: that is
+	// neither the id of a server the run uses nor an http(s) URL; it is refused
+	// once the run's servers are known, before any request.
+	ErrUnknownCollectionSource = errors.New("unknown collection source")
 	// ErrUnsupportedCollectionType indicates a collection type is unsupported.
 	ErrUnsupportedCollectionType = errors.New("unsupported collection type")
 	// ErrUnsupportedCollectionFormat indicates a collection format is unsupported.
@@ -269,9 +308,21 @@ var (
 	// ErrLockfileInvalid indicates the lockfile is malformed or unsupported.
 	ErrLockfileInvalid = errors.New("lockfile is invalid")
 	// ErrLockfileDrift indicates lock --check found the lockfile on disk differs
-	// from what a fresh lock would write. Unlike ErrLockfileMismatch, the file covers
+	// from what lock would write now. Unlike ErrLockfileMismatch, the file covers
 	// the roots but is out of date.
 	ErrLockfileDrift = errors.New("lockfile is out of date")
+	// ErrInvalidRefreshSelection indicates a --collection or --role value that
+	// names no collection or role install name, an empty list element included.
+	ErrInvalidRefreshSelection = errors.New("invalid --collection or --role value")
+	// ErrRefreshSelectionWithoutRefresh indicates --collection or --role without
+	// --refresh, whose pins they narrow: alone they would move nothing.
+	ErrRefreshSelectionWithoutRefresh = errors.New("--collection and --role select what --refresh moves, and --refresh is not set")
+	// ErrRefreshSelectionNotLocked indicates a --collection or --role name the
+	// lockfile pins nothing for, as a typo does; it is refused before resolving.
+	ErrRefreshSelectionNotLocked = errors.New("--collection or --role names no entry of the lockfile")
+	// ErrRefreshSelectionLockfileUnreadable indicates --collection or --role over a
+	// lockfile that exists but does not load: without its pins every entry would move.
+	ErrRefreshSelectionLockfileUnreadable = errors.New("--collection and --role need a lockfile that loads")
 
 	// ErrInvalidTimeout indicates the --timeout value is neither a positive
 	// integer number of seconds nor a valid positive Go duration string.
@@ -304,7 +355,7 @@ var (
 	ErrInvalidCollectionVersion = errors.New("collection version is not an exact version")
 	// ErrInvalidCollectionConstraint indicates a galaxy.toml version constraint
 	// semver refuses at load; requirements.yml leaves that check to the solver,
-	// so only the TOML path raises it.
+	// so only the TOML path and migrate raise it.
 	ErrInvalidCollectionConstraint = errors.New("invalid collection version constraint")
 	// ErrUnsafeRemovalPath indicates a computed removal path failed a
 	// containment check against its expected root directory.
@@ -313,6 +364,10 @@ var (
 	// failed to load for a reason other than fs.ErrNotExist. Cleanup aborts: the
 	// roots it would contribute are unknown and could protect any project's copies.
 	ErrProjectRequirementsUnreadable = errors.New("project requirements file is unreadable")
+	// ErrProjectRequirementsMissing indicates a recorded project whose directory
+	// remains with none of its requirements files and no stand-in beside them.
+	// Cleanup aborts: reading it as needing nothing would remove what it uses.
+	ErrProjectRequirementsMissing = errors.New("recorded project has no requirements file or lockfile")
 	// ErrCorruptManifest indicates a MANIFEST.json exists but is not valid JSON. It
 	// is reported, and the install counts as neither a reachability source nor a
 	// deletion candidate.
@@ -378,13 +433,13 @@ var (
 	ErrTokenTLSPolicyFromFile = errors.New(
 		"galaxy server certificate verification was disabled by a configuration file for a token it did not supply")
 
-	// ErrGalaxyAuthFailed indicates a server answered root metadata with 401 or 403.
-	// Fail-closed: unlike a 404 it aborts the run rather than falling through to a
-	// server that might answer anonymously.
+	// ErrGalaxyAuthFailed indicates a server answered a Galaxy metadata request with
+	// 401 or 403. Fail-closed: unlike a 404 it aborts the run rather than falling
+	// through to a server that might answer anonymously.
 	ErrGalaxyAuthFailed = errors.New("galaxy server authentication failed")
-	// ErrGalaxyServerUnavailable indicates a server kept answering root metadata
-	// with a retryable status until the retry budget was spent. It aborts the run:
-	// an outage is no evidence the collection is absent there.
+	// ErrGalaxyServerUnavailable means a metadata request failed in transport (DNS,
+	// TLS, connection, redirects) or got a status but 200, 401, 403, 404 or a
+	// revalidation's 304. It aborts the run: an outage is no evidence of absence.
 	ErrGalaxyServerUnavailable = errors.New("galaxy server unavailable")
 
 	// ErrCollectionsPathEscape names the component under cfg.DownloadPath that made
@@ -434,7 +489,7 @@ var (
 	// ErrKeyringUnreadable for its one-command remedy, named in the text.
 	ErrKeyringIsKeybox = errors.New(
 		"keyring is a GnuPG keybox (.kbx), which this tool cannot read; export an armored keyring instead: " +
-			"gpg --no-default-keyring --keyring <kbx> --export --armor > keyring.asc")
+			"gpg --no-default-keyring --keyring <kbx> --export --armor KEYID > keyring.asc")
 	// ErrKeyringRequired indicates a requirements entry declares signatures: while
 	// no keyring is configured. It is refused, as ansible-galaxy does, rather than
 	// installed unverified; unlike ErrKeyringUnreadable, no keyring was named.
@@ -526,8 +581,8 @@ var (
 	ErrGitSSHNoCredential = errors.New("no ssh credential for git repository")
 
 	// ErrGitTransportFailed wraps a go-git transport failure: connection, TLS or
-	// protocol errors, a remote ERR, an origin-changing redirect, or an unloadable
-	// host-key database. Network class.
+	// protocol errors, a remote ERR other than refusing an unadvertised commit, an
+	// origin-changing redirect, or an unloadable host-key database. Network class.
 	ErrGitTransportFailed = errors.New("git transport failure")
 	// ErrGitAuthFailed reports the remote refused this run's credential, or its
 	// host key is not the one known_hosts vouches for. Network class, like a
@@ -539,7 +594,7 @@ var (
 	// has no candidate for what requirements.yml asked for.
 	ErrGitRefNotFound = errors.New("git ref not found on the remote")
 	// ErrGitCommitNotFound reports that a commit named by its hash is not
-	// reachable on the remote, or that the remote did not ship it.
+	// reachable on the remote: refused when wanted by hash, or not shipped.
 	ErrGitCommitNotFound = errors.New("git commit not found on the remote")
 
 	// ErrGitCommitMismatch reports the remote shipped a pack without the commit it
@@ -636,8 +691,9 @@ var (
 	// answered, and none knows the role. Resolution class, like a collection
 	// no server has.
 	ErrRoleNotFound = errors.New("role not found on any configured Galaxy server")
-	// ErrRoleVersionNotFound reports that the version asked for is not among
-	// the versions the Galaxy server lists for the role.
+	// ErrRoleVersionNotFound reports that the version asked for is not among the
+	// versions the Galaxy server lists for the role, or that the server which
+	// listed the role answers 404 for its versions.
 	ErrRoleVersionNotFound = errors.New("role version not found")
 	// ErrRoleVersionsIncomparable reports role version names that cannot be ordered
 	// (a numeric component against a textual one); ansible fails the same way, and

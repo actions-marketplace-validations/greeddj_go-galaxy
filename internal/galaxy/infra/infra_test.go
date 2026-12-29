@@ -13,27 +13,30 @@ import (
 	"github.com/greeddj/go-galaxy/internal/galaxy/urlsource"
 )
 
-// recordingPrinter is a minimal output.Printer stub that records every
-// Debugf line verbatim (format expanded via fmt semantics), so a test can
-// assert on the exact rendered bytes rather than on call shape alone.
+// recordingPrinter is an output.Printer stub recording each Debugf and Warnf
+// line as rendered, so a test asserts the exact bytes, not the call shape.
 type recordingPrinter struct {
 	debugLines []string
+	warnLines  []string
 }
 
 func (p *recordingPrinter) Printf(string, ...any)                        {}
 func (p *recordingPrinter) PersistentPrintf(string, ...any)              {}
 func (p *recordingPrinter) Okf(string, ...any)                           {}
-func (p *recordingPrinter) OkVersionf(string, string, ...any)            {}
+func (p *recordingPrinter) OkVersionf(string, string, string, ...any)    {}
 func (p *recordingPrinter) Updatef(string, ...any)                       {}
 func (p *recordingPrinter) Errorf(string, ...any)                        {}
 func (p *recordingPrinter) ErrorVersionf(string, string, string, ...any) {}
-func (p *recordingPrinter) Warnf(string, ...any)                         {}
 
 func (p *recordingPrinter) Debugf(format string, args ...any) {
 	p.debugLines = append(p.debugLines, fmt.Sprintf(format, args...))
 }
 
 func (p *recordingPrinter) DebugSincef(time.Time, string, ...any) {}
+
+func (p *recordingPrinter) Warnf(format string, args ...any) {
+	p.warnLines = append(p.warnLines, fmt.Sprintf(format, args...))
+}
 
 // assertContainsAll fails the test unless line contains every one of want,
 // kept apart so the caller stays under the cyclomatic-complexity budget.
@@ -161,6 +164,63 @@ func TestDebugConfigSourcesNamesProjectSettingsWithoutLeakingToken(t *testing.T)
 	New(silent, nil).DebugConfigSources(cfg)
 	if len(silent.debugLines) != 1 || strings.Contains(silent.debugLines[0], "Galaxy.toml") {
 		t.Errorf("debug lines = %q, want the server line alone when nothing came from galaxy.toml", silent.debugLines)
+	}
+}
+
+// TestDebugConfigSourcesCreditsTheServerSourceThatDecided pins every server
+// source line whole: a list names its ids, one server its URL, and an
+// environment list is named with or without an ansible.cfg.
+func TestDebugConfigSourcesCreditsTheServerSourceThatDecided(t *testing.T) {
+	t.Parallel()
+	hub := config.Server{ID: "hub", URL: "https://hub.example"}
+	pub := config.Server{ID: "pub", URL: "https://pub.example"}
+	anon := []config.Server{{URL: hub.URL}}
+	const anonLine = `Galaxy server "": url=https://hub.example token=false insecure_skip_tls_verify=false`
+	const hubLine = `Galaxy server "hub": url=https://hub.example token=false insecure_skip_tls_verify=false`
+	const pubLine = `Galaxy server "pub": url=https://pub.example token=false insecure_skip_tls_verify=false`
+	cases := []struct {
+		cfg  *config.Config
+		name string
+		want []string
+	}{
+		{
+			name: "ansible.cfg server_list",
+			cfg:  &config.Config{AnsibleConfigPath: "ansible.cfg", AnsibleServerListUsed: true, Servers: []config.Server{hub, pub}},
+			want: []string{"Ansible.cfg ansible.cfg: galaxy.server_list=hub,pub", hubLine, pubLine},
+		},
+		{
+			name: "ANSIBLE_GALAXY_SERVER_LIST beside an ansible.cfg",
+			cfg: &config.Config{
+				AnsibleConfigPath: "ansible.cfg", AnsibleServerListUsed: true, AnsibleServerListEnvUsed: true,
+				Servers: []config.Server{hub},
+			},
+			want: []string{"Env ANSIBLE_GALAXY_SERVER_LIST: galaxy.server_list=hub", hubLine},
+		},
+		{
+			name: "ANSIBLE_GALAXY_SERVER_LIST with no ansible.cfg",
+			cfg:  &config.Config{AnsibleServerListUsed: true, AnsibleServerListEnvUsed: true, Servers: []config.Server{hub}},
+			want: []string{"Env ANSIBLE_GALAXY_SERVER_LIST: galaxy.server_list=hub", hubLine},
+		},
+		{
+			name: "ansible.cfg server",
+			cfg:  &config.Config{AnsibleConfigPath: "ansible.cfg", AnsibleServerUsed: true, Server: hub.URL, Servers: anon},
+			want: []string{"Ansible.cfg ansible.cfg: galaxy.server=https://hub.example", anonLine},
+		},
+		{
+			name: "ANSIBLE_GALAXY_SERVER",
+			cfg:  &config.Config{AnsibleServerUsed: true, AnsibleServerEnvUsed: true, Server: hub.URL, Servers: anon},
+			want: []string{"Env ANSIBLE_GALAXY_SERVER: galaxy.server=https://hub.example", anonLine},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			printer := &recordingPrinter{}
+			New(printer, nil).DebugConfigSources(tc.cfg)
+			if !slices.Equal(printer.debugLines, tc.want) {
+				t.Errorf("debug lines = %q, want %q", printer.debugLines, tc.want)
+			}
+		})
 	}
 }
 

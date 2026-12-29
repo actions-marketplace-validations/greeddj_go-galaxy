@@ -84,6 +84,25 @@ func TestParseRef(t *testing.T) {
 	}
 }
 
+// TestParseRefNamesNoURL pins that a URL typed as a ref, bare or behind a
+// refs/ prefix, is refused without the message quoting it.
+func TestParseRefNamesNoURL(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{
+		"https://u:s3cret@h.example/x",
+		"refs/heads/https://u:s3cret@h.example/x",
+		"refs/other/https://u:s3cret@h.example/x",
+	} {
+		_, err := ParseRef(raw)
+		if !errors.Is(err, helpers.ErrInvalidGitRef) {
+			t.Fatalf("ParseRef(%q) error = %v, want %v", raw, err, helpers.ErrInvalidGitRef)
+		}
+		if strings.Contains(err.Error(), "s3cret") {
+			t.Fatalf("ParseRef(%q) error %q quotes the URL", raw, err)
+		}
+	}
+}
+
 func TestIsCommitHash(t *testing.T) {
 	t.Parallel()
 	if !IsCommitHash(testCommit) {
@@ -92,6 +111,36 @@ func TestIsCommitHash(t *testing.T) {
 	for _, bad := range []string{"", testCommit[:39], testCommit + "0", strings.ToUpper(testCommit), strings.Repeat("g", 40)} {
 		if IsCommitHash(bad) {
 			t.Fatalf("IsCommitHash(%q) accepted", bad)
+		}
+	}
+}
+
+// TestRefAdmits pins which commit a pin recorded under a ref may name: any
+// canonical hash under HEAD, a branch or a tag, under a commit ref that
+// commit alone, and never a malformed one.
+func TestRefAdmits(t *testing.T) {
+	t.Parallel()
+	const other = "fedcba9876543210fedcba9876543210fedcba98"
+	for _, tc := range []struct {
+		raw, commit string
+		want        bool
+	}{
+		{raw: "HEAD", commit: testCommit, want: true},
+		{raw: "main", commit: other, want: true},
+		{raw: "refs/tags/1.0", commit: testCommit, want: true},
+		{raw: testCommit, commit: testCommit, want: true},
+		{raw: strings.ToUpper(testCommit), commit: testCommit, want: true},
+		{raw: testCommit, commit: other, want: false},
+		{raw: testCommit, commit: strings.ToUpper(testCommit), want: false},
+		{raw: "main", commit: testCommit[:39], want: false},
+		{raw: "main", commit: "", want: false},
+	} {
+		ref, err := ParseRef(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseRef(%q): %v", tc.raw, err)
+		}
+		if got := ref.Admits(tc.commit); got != tc.want {
+			t.Fatalf("ParseRef(%q).Admits(%q) = %t, want %t", tc.raw, tc.commit, got, tc.want)
 		}
 	}
 }

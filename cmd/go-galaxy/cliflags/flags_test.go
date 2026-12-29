@@ -108,7 +108,7 @@ func wantRequirementsFileFlag() wantStringFlag {
 		name:        "requirements-file",
 		aliases:     []string{"r", "role-file"},
 		defaultText: "galaxy.toml if present, else requirements.yml",
-		usage: "Path to the requirements file: requirements.yml, or galaxy.toml by its .toml extension; " +
+		usage: "Path to the requirements file, named *.yml or *.yaml for YAML or *.toml for galaxy.toml; " +
 			"unset, ./galaxy.toml is read when present, else ./requirements.yml",
 		envKeys: []string{"GO_GALAXY_REQUIREMENTS_FILE", "ANSIBLE_GALAXY_REQUIREMENTS_FILE"},
 	}
@@ -126,6 +126,24 @@ func TestCollectionFlagsRequirementsFile(t *testing.T) {
 		}
 	}
 	t.Fatal("CollectionFlags() mounts no requirements-file flag")
+}
+
+// TestMigrateFlagsReadNoVariable pins migrate's one flag: the names every
+// command takes the requirements file by, requirements.yml as its value, and
+// no environment source, so an export aimed at install never picks its input.
+func TestMigrateFlagsReadNoVariable(t *testing.T) {
+	t.Parallel()
+	flags := MigrateFlags()
+	if len(flags) != 1 {
+		t.Fatalf("MigrateFlags() returned %d flags, want 1", len(flags))
+	}
+	assertStringFlag(t, flags[0], wantStringFlag{
+		name:    "requirements-file",
+		aliases: []string{"r", "role-file"},
+		usage:   "Path to the requirements.yml to migrate, named *.yml or *.yaml; galaxy.toml is written beside it",
+		value:   "requirements.yml",
+		envKeys: []string{},
+	})
 }
 
 // TestDryRunEnv checks that the persistent --dry-run flag can be set via
@@ -187,4 +205,95 @@ func TestLockFlagsTakeCheckInPlaceOfFrozen(t *testing.T) {
 // hasFlag reports whether flags declares name.
 func hasFlag(flags []cli.Flag, name string) bool {
 	return slices.ContainsFunc(flags, func(f cli.Flag) bool { return slices.Contains(f.Names(), name) })
+}
+
+// findStringFlag returns the *cli.StringFlag flags declares as name, failing
+// the test when there is none.
+func findStringFlag(t *testing.T, flags []cli.Flag, name string) *cli.StringFlag {
+	t.Helper()
+	for _, flag := range flags {
+		if sf, ok := flag.(*cli.StringFlag); ok && sf.Name == name {
+			return sf
+		}
+	}
+	t.Fatalf("no string flag %q declared", name)
+	return nil
+}
+
+// TestAnsiblePathSourcesExpandOnlyTheAnsibleSpelling pins the three path flags'
+// variables in precedence order, the ANSIBLE_ one last and listed in help, and
+// that only it expands ~ and $VAR. Not parallel: t.Setenv.
+func TestAnsiblePathSourcesExpandOnlyTheAnsibleSpelling(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	rows := []struct {
+		flag *cli.StringFlag
+		keys []string
+	}{
+		{flag: findStringFlag(t, CommonFlags(), "cache-dir"), keys: []string{"GO_GALAXY_CACHE_DIR", "ANSIBLE_GALAXY_CACHE_DIR"}},
+		{
+			flag: findStringFlag(t, CollectionFlags(), "download-path"),
+			keys: []string{"GO_GALAXY_COLLECTIONS_PATH", "GO_GALAXY_DOWNLOAD_PATH", "ANSIBLE_COLLECTIONS_PATH"},
+		},
+		{flag: findStringFlag(t, LockFlags(), "roles-path"), keys: []string{"GO_GALAXY_ROLES_PATH", "ANSIBLE_ROLES_PATH"}},
+	}
+	for _, row := range rows {
+		if got := envKeys(t, row.flag.Sources); !slices.Equal(got, row.keys) {
+			t.Errorf("--%s env sources = %v, want %v", row.flag.Name, got, row.keys)
+		}
+		if got := row.flag.Sources.EnvKeys(); !slices.Equal(got, row.keys) {
+			t.Errorf("--%s help lists %v, want %v", row.flag.Name, got, row.keys)
+		}
+		for i, src := range row.flag.Sources.Chain {
+			t.Setenv(row.keys[i], "~/x")
+			want := "~/x"
+			if i == len(row.keys)-1 {
+				want = home + "/x"
+			}
+			if got, ok := src.Lookup(); !ok || got != want {
+				t.Errorf("%s = %q (found %t), want %q", row.keys[i], got, ok, want)
+			}
+		}
+	}
+}
+
+// ansibleSourceLookup sets key to value and returns what the ANSIBLE_ source
+// at the end of flag's chain reports for it.
+func ansibleSourceLookup(t *testing.T, flag *cli.StringFlag, key, value string) string {
+	t.Helper()
+	t.Setenv(key, value)
+	chain := flag.Sources.Chain
+	got, ok := chain[len(chain)-1].Lookup()
+	if !ok {
+		t.Fatalf("%s not found after t.Setenv", key)
+	}
+	return got
+}
+
+// TestAnsiblePathSourcesExpandEachListEntry pins that the two ":" list
+// variables expand and clean entry by entry, so a later "~" expands too, while
+// a variable holding ":" still adds entries. Not parallel: t.Setenv.
+func TestAnsiblePathSourcesExpandEachListEntry(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GG_LIST", "/opt/a:/opt/b")
+	collections := findStringFlag(t, CollectionFlags(), "download-path")
+	roles := findStringFlag(t, LockFlags(), "roles-path")
+	cacheDir := findStringFlag(t, CommonFlags(), "cache-dir")
+
+	rows := []struct {
+		flag             *cli.StringFlag
+		key, value, want string
+	}{
+		{flag: collections, key: "ANSIBLE_COLLECTIONS_PATH", value: "~/a:~/b/../c", want: home + "/a:" + home + "/c"},
+		{flag: roles, key: "ANSIBLE_ROLES_PATH", value: ":./r:", want: ":r:"},
+		{flag: collections, key: "ANSIBLE_COLLECTIONS_PATH", value: "$GG_LIST", want: "/opt/a:/opt/b"},
+		{flag: cacheDir, key: "ANSIBLE_GALAXY_CACHE_DIR", value: "~/x/../cache/", want: home + "/cache"},
+		{flag: cacheDir, key: "ANSIBLE_GALAXY_CACHE_DIR", value: "", want: ""},
+	}
+	for _, row := range rows {
+		if got := ansibleSourceLookup(t, row.flag, row.key, row.value); got != row.want {
+			t.Errorf("%s=%q reads as %q, want %q", row.key, row.value, got, row.want)
+		}
+	}
 }

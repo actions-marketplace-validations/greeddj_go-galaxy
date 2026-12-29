@@ -3,29 +3,61 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/greeddj/go-galaxy/internal/galaxy/helpers"
 	"github.com/urfave/cli/v3"
 )
 
-// requirementsFileFlagName is the flag RequirementsPath reads; a command that
-// mounts no flag by this name gets "" and no file system access at all.
+// requirementsFileFlagName is the flag RequirementsPath and MigrateSourcePath
+// read; a command that mounts no flag by this name gets "" and no file system
+// access at all.
 const requirementsFileFlagName = "requirements-file"
 
 // RequirementsPath picks the run's requirements file: a set flag or variable
-// verbatim, else ./galaxy.toml when it is a regular file, else the relative
-// name requirements.yml without a Stat; the warning is "" or a printable line.
-func RequirementsPath(c *cli.Command) (string, string) {
+// whose name ends in .yml, .yaml or .toml, else discovery; the warning is ""
+// or a printable line, and a set value is never Stat'ed here.
+func RequirementsPath(c *cli.Command) (string, string, error) {
 	if !flagMounted(c, requirementsFileFlagName) {
-		return "", ""
+		return "", "", nil
 	}
-	// An exported-empty variable counts as set and yields "", exactly as the
-	// flag did before discovery existed; discovery never outranks a source.
+	// An exported-empty variable counts as set, so its "" is refused here
+	// rather than handed on as a path; discovery never outranks a source.
 	if c.IsSet(requirementsFileFlagName) {
-		return c.String(requirementsFileFlagName), ""
+		path := c.String(requirementsFileFlagName)
+		if !hasRequirementsFileExtension(path) {
+			return "", "", fmt.Errorf("%w: %q", helpers.ErrRequirementsFileName, path)
+		}
+		return path, "", nil
 	}
-	return discoverRequirementsPath()
+	path, warning := discoverRequirementsPath()
+	return path, warning, nil
+}
+
+// MigrateSourcePath returns the requirements.yml migrate reads: -r as given,
+// else requirements.yml, never discovery and no variable. A name not ending in
+// .yml or .yaml, any case, a .toml one and "" included, is ErrMigrateSourceName.
+func MigrateSourcePath(c *cli.Command) (string, error) {
+	path := c.String(requirementsFileFlagName)
+	ext := filepath.Ext(path)
+	switch {
+	case strings.EqualFold(ext, ".yml") || strings.EqualFold(ext, ".yaml"):
+		return path, nil
+	case strings.EqualFold(ext, ".toml"):
+		return "", fmt.Errorf("%w: %q is a galaxy.toml already", helpers.ErrMigrateSourceName, path)
+	default:
+		return "", fmt.Errorf("%w: %q", helpers.ErrMigrateSourceName, path)
+	}
+}
+
+// hasRequirementsFileExtension reports whether path ends in .yml, .yaml or
+// .toml, case ignored as projectfile.IsTOMLPath ignores it, so /dev/stdin, a
+// <(...) descriptor and "" fail.
+func hasRequirementsFileExtension(path string) bool {
+	ext := filepath.Ext(path)
+	return strings.EqualFold(ext, ".yml") || strings.EqualFold(ext, ".yaml") || strings.EqualFold(ext, ".toml")
 }
 
 // discoverRequirementsPath applies the unset-flag rule: a candidate stays

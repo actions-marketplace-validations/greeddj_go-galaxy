@@ -55,7 +55,7 @@ func (r *errRecorder) Write(p []byte) (int, error) {
 
 // newRootCommand builds the root command; onErr receives ExitErrHandler's error
 // and errOut becomes the root's ErrWriter, wrapped in the returned errRecorder.
-// Each exit phrase in Description leads its row in docs/exit-codes.md.
+// Each exit phrase in Description leads its row in docs/reference/exit-codes.md.
 func newRootCommand(onErr func(error), errOut io.Writer) (*cli.Command, *errRecorder) {
 	report := &errRecorder{w: errOut}
 	cmd := &cli.Command{
@@ -75,7 +75,9 @@ func newRootCommand(onErr func(error), errOut io.Writer) (*cli.Command, *errReco
 			"  8    Cache contention\n" +
 			"  9    Persisted cache state is corrupt or oversized\n" +
 			"  10   Signature verification failure\n" +
-			"  130  Interrupted\n",
+			"  129  Interrupted: a caught SIGHUP\n" +
+			"  130  Interrupted: a caught SIGINT\n" +
+			"  143  Interrupted: a caught SIGTERM\n",
 		HideHelpCommand:        true,
 		UseShortOptionHandling: true,
 		DefaultCommand:         "install",
@@ -92,6 +94,7 @@ func newRootCommand(onErr func(error), errOut io.Writer) (*cli.Command, *errReco
 			commands.Tree(),
 			commands.Explain(),
 			commands.Outdated(),
+			commands.Migrate(),
 		},
 		ExitErrHandler: func(_ context.Context, _ *cli.Command, err error) {
 			if onErr != nil {
@@ -148,8 +151,8 @@ func run() int {
 		sig = *p
 	}
 
-	// Not covered by a test, since run executes a real command: report.written
-	// decides whether a flag failure is printed here or urfave already said it.
+	// report.written decides whether a flag failure is printed here or urfave
+	// already said it.
 	code, printErr := handleResult(runErr, cmdErr, sig, report.written)
 	if printErr != nil {
 		progress.Errorf("%s", printErr.Error())

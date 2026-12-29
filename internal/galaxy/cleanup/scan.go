@@ -10,37 +10,41 @@ import (
 	"path/filepath"
 
 	"github.com/Masterminds/semver/v3"
+	"github.com/greeddj/go-galaxy/internal/galaxy/extractmarker"
 	"github.com/greeddj/go-galaxy/internal/galaxy/helpers"
 	"github.com/greeddj/go-galaxy/internal/galaxy/output"
 	"github.com/greeddj/go-galaxy/internal/galaxy/store"
 	"github.com/psvmcc/hub/pkg/types"
 )
 
-// scanProjectWorkspace scans a project's collections workspace into the index.
-// An absent or unrooted workspace is skipped, the latter with a warning quoting
-// projectPath (checkout content); a scan IO error aborts the run.
+// scanProjectWorkspace scans a project's recorded collections workspace into
+// the index, reporting a recorded path it left unwalked: absent, holding no
+// ansible_collections, or unrooted, warned quoting projectPath. A scan IO error aborts.
 func scanProjectWorkspace(
 	out output.Printer,
 	projectPath string,
 	project store.ProjectRecord,
 	index map[string][]installedCollection,
 	byKey map[string][]installedCollection,
-	deps map[string]map[string]string,
-) error {
-	ws, err := openProjectWorkspace(projectPath, project)
+) (bool, error) {
+	if project.CollectionsPath == "" {
+		out.Debugf("project %q: no collections path recorded; collections are not scanned", projectPath)
+		return false, nil
+	}
+	ws, err := openProjectWorkspace(project.CollectionsPath)
 	if err != nil {
 		out.Warnf("skipping project %q: %v; nothing under it was scanned or removed", projectPath, err)
-		return nil
+		return true, nil
 	}
 	if ws.root == nil {
-		return nil
+		return true, nil
 	}
 	defer func() { _ = ws.root.Close() }()
 
-	if err := scanInstalledCollections(out, ws, index, byKey, deps); err != nil {
-		return fmt.Errorf("failed to scan %q: %w", ws.path, err)
+	if err := scanInstalledCollections(out, ws, index, byKey); err != nil {
+		return false, fmt.Errorf("failed to scan %q: %w", ws.path, err)
 	}
-	return nil
+	return false, nil
 }
 
 // scanInstalledCollections indexes only manifests at exactly
@@ -51,7 +55,6 @@ func scanInstalledCollections(
 	ws workspace,
 	index map[string][]installedCollection,
 	byKey map[string][]installedCollection,
-	deps map[string]map[string]string,
 ) error {
 	nsEntries, err := fs.ReadDir(ws.fsys, "ansible_collections")
 	if err != nil {
@@ -64,7 +67,7 @@ func scanInstalledCollections(
 		if !nsEntry.IsDir() {
 			continue
 		}
-		if err := scanNamespaceDir(out, ws, nsEntry.Name(), index, byKey, deps); err != nil {
+		if err := scanNamespaceDir(out, ws, nsEntry.Name(), index, byKey); err != nil {
 			return err
 		}
 	}
@@ -79,7 +82,6 @@ func scanNamespaceDir(
 	ns string,
 	index map[string][]installedCollection,
 	byKey map[string][]installedCollection,
-	deps map[string]map[string]string,
 ) error {
 	nameEntries, err := fs.ReadDir(ws.fsys, path.Join("ansible_collections", ns))
 	if err != nil {
@@ -93,7 +95,7 @@ func scanNamespaceDir(
 		if !nameEntry.IsDir() {
 			continue
 		}
-		if err := scanCollectionDir(out, ws, ns, nameEntry.Name(), index, byKey, deps); err != nil {
+		if err := scanCollectionDir(out, ws, ns, nameEntry.Name(), index, byKey); err != nil {
 			return err
 		}
 	}
@@ -120,7 +122,6 @@ func scanCollectionDir(
 	ns, name string,
 	index map[string][]installedCollection,
 	byKey map[string][]installedCollection,
-	deps map[string]map[string]string,
 ) error {
 	rel := path.Join("ansible_collections", ns, name, helpers.ManifestFileName)
 	manifestPath := filepath.Join(ws.path, filepath.FromSlash(rel))
@@ -165,9 +166,12 @@ func scanCollectionDir(
 	if !ok {
 		return nil
 	}
+	// Indexed either way, so an untrusted copy's dependencies still count;
+	// removal acts on trusted copies alone.
+	record.Trusted = trustedCopy(ws.root, ns, name, record.Version)
+	record.Deps = extractDeps(manifest)
 	index[record.FQDN] = append(index[record.FQDN], record)
 	byKey[key] = append(byKey[key], record)
-	deps[key] = extractDeps(manifest)
 	return nil
 }
 
@@ -220,6 +224,27 @@ func buildInstalledRecord(
 		CollectionsDir: collectionsPath,
 		Parsed:         parsed,
 	}, key, true, nil
+}
+
+// infoDirName is the <namespace>.<name>-<version>.info directory beside an
+// installed collection, holding its GALAXY.yml and this tool's extract marker.
+func infoDirName(namespace, name, version string) string {
+	return fmt.Sprintf("%s.%s-%s.info", namespace, name, version)
+}
+
+// trustedCopy reports whether a collection copy under root is this tool's: an
+// extract marker in its .info directory, or in the collection directory where
+// older releases wrote it, whose tally equals the tree as install counts it.
+func trustedCopy(root *os.Root, ns, name, version string) bool {
+	tree := path.Join("ansible_collections", ns, name)
+	for _, dir := range []string{path.Join("ansible_collections", infoDirName(ns, name, version)), tree} {
+		for _, sha := range extractmarker.SHAs(root, dir) {
+			if extractmarker.Check(root, dir, sha, tree).Matches() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func extractDeps(manifest types.GalaxyCollectionVersionInfoManifest) map[string]string {

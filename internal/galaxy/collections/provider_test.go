@@ -260,7 +260,7 @@ func TestNoDepsProviderReturnsEmptyDependencies(t *testing.T) {
 // ok=false while Universe still reads the versions list.
 func TestProviderHighestEmptyFallsBackToUniverse(t *testing.T) {
 	t.Parallel()
-	srv := newEmptyHighestVersionServer(t)
+	srv := newHighestVersionServer(t, "")
 
 	cfg := &config.Config{Server: srv.URL}
 	runtime := infra.New(noopPrinter{}, srv.Client())
@@ -280,9 +280,10 @@ func TestProviderHighestEmptyFallsBackToUniverse(t *testing.T) {
 	}
 }
 
-// newEmptyHighestVersionServer serves acme/widgets' v3 root metadata, with
-// highest_version left empty, and its versions list; anything else 404s.
-func newEmptyHighestVersionServer(t *testing.T) *httptest.Server {
+// newHighestVersionServer serves acme/widgets' v3 root metadata, with
+// highest_version set to highest (a shape fakegalaxy never serves when empty
+// or unparsable), and its versions list; anything else 404s.
+func newHighestVersionServer(t *testing.T, highest string) *httptest.Server {
 	t.Helper()
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -291,15 +292,19 @@ func newEmptyHighestVersionServer(t *testing.T) *httptest.Server {
 		case "/api/v3/collections/acme/widgets/":
 			root := map[string]any{
 				"versions_url":    srv.URL + "/api/v3/collections/acme/widgets/versions/",
-				"highest_version": map[string]any{"href": "", "version": ""},
+				"highest_version": map[string]any{"href": "", "version": highest},
 			}
-			_ = json.NewEncoder(w).Encode(root)
+			if err := json.NewEncoder(w).Encode(root); err != nil {
+				t.Errorf("encoding the collection root: %v", err)
+			}
 		case "/api/v3/collections/acme/widgets/versions/":
 			payload := map[string]any{
 				"meta": map[string]any{"count": 1},
 				"data": []map[string]any{{"version": testVersion100, "href": srv.URL + "/api/v3/collections/acme/widgets/versions/1.0.0/"}},
 			}
-			_ = json.NewEncoder(w).Encode(payload)
+			if err := json.NewEncoder(w).Encode(payload); err != nil {
+				t.Errorf("encoding the versions page: %v", err)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -325,13 +330,13 @@ func TestIsUnknownPackageErrorClassification(t *testing.T) {
 		{name: "bare 404", err: notFound, want: true},
 		{name: "ErrLoadMetadataFailed", err: helpers.ErrLoadMetadataFailed, want: true},
 		{
-			name: "401 wrapped in ErrGalaxyAuthFailed",
-			err:  fmt.Errorf("%w: server a: %w", helpers.ErrGalaxyAuthFailed, unauthorized),
+			name: "401, the root walk's shape",
+			err:  fmt.Errorf("server a: %w", unauthorized),
 			want: false,
 		},
 		{
-			name: "503 wrapped in ErrGalaxyServerUnavailable",
-			err:  fmt.Errorf("%w: server a: %w", helpers.ErrGalaxyServerUnavailable, unavailable),
+			name: "503, the root walk's shape",
+			err:  fmt.Errorf("server a: %w", unavailable),
 			want: false,
 		},
 	}

@@ -3,8 +3,6 @@ package commands
 import (
 	"bufio"
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,7 +43,7 @@ func projFlagEnvKeys() []string {
 }
 
 // projUnsetEnv unsets each key for the test through t.Setenv, which restores
-// it on cleanup; an exported-empty value counts as set, so Setenv("") alone
+// it on cleanup; an exported-empty value can count as set, so Setenv("") alone
 // would not do.
 func projUnsetEnv(t *testing.T, keys ...string) {
 	t.Helper()
@@ -549,8 +547,8 @@ func projLockfileHash(t *testing.T, path string) string {
 }
 
 // projCommandRows returns the rows. With --lock-file set a galaxy.toml is never
-// loaded for its lock_file, so neither an unset variable nor bytes that are not
-// TOML stop hash, and tree and explain read their roots without expanding.
+// loaded for its lock_file, so an unset variable does not stop hash, and tree
+// and explain read their roots without expanding.
 func projCommandRows() []projCommandRow {
 	locks := []string{"--lock-file", filepath.Join("locks", lockfile.DefaultName)}
 	return []projCommandRow{
@@ -570,8 +568,8 @@ func projCommandRows() []projCommandRow {
 			args: locks, check: projCheckTreeReadsLockFile},
 		{name: "explain --lock-file passes over an unset variable", command: Explain, toml: projUnsetTOML,
 			args: append(slices.Clone(locks), "acme.widgets"), check: projCheckExplainReadsLockFile},
-		{name: "hash --lock-file naming no file keys a galaxy.toml that is not TOML", command: Hash, toml: notTOMLContent,
-			args: []string{"--lock-file", filepath.Join("absent", lockfile.DefaultName)}, check: projCheckHashIsRawBytes},
+		{name: "hash --lock-file naming no file refuses a galaxy.toml that is not TOML", command: Hash, toml: notTOMLContent,
+			args: []string{"--lock-file", filepath.Join("absent", lockfile.DefaultName)}, check: projCheckHashRefusesNotTOML},
 	}
 }
 
@@ -615,15 +613,14 @@ func projCheckHashIsFlagLockfile(t *testing.T, dir, stdout string, err error) {
 	assertConfigField(t, "hash stdout", stdout, projLockfileHash(t, filepath.Join(dir, "other", lockfile.DefaultName)))
 }
 
-// projCheckHashIsRawBytes pins the fallback key over the requirements bytes as
-// they are: with no lockfile at the flag's path, hash never parses the file.
-func projCheckHashIsRawBytes(t *testing.T, _, stdout string, err error) {
+// projCheckHashRefusesNotTOML pins that with no lockfile at the flag's path
+// hash parses the file it keys on, so bytes that are not TOML yield no key.
+func projCheckHashRefusesNotTOML(t *testing.T, _, stdout string, err error) {
 	t.Helper()
-	if err != nil {
-		t.Fatalf("hash: %v", err)
+	projAssertUsageError(t, err, helpers.ErrInvalidRequirementsTOML, "load requirements galaxy.toml")
+	if stdout != "" {
+		t.Errorf("stdout = %q, want nothing printed", stdout)
 	}
-	sum := sha256.Sum256([]byte(notTOMLContent))
-	assertConfigField(t, "hash stdout", stdout, "sha256:"+hex.EncodeToString(sum[:])+"\n")
 }
 
 func projCheckTreeReadsLockFile(t *testing.T, _, stdout string, err error) {
@@ -657,8 +654,8 @@ func projCheckUnsetVariable(t *testing.T, _, stdout string, err error) {
 	}
 }
 
-// projServerRow is one row of TestProjectServers: the token of the one
-// [[tool.go-galaxy.servers]] entry, the variables beside it, and either the
+// projServerRow is one row of TestProjectServers: the one servers entry's
+// token ("" writes no token key), the variables beside it, and either the
 // refusal expected or the token the Config must reveal.
 type projServerRow struct {
 	env       map[string]string
@@ -669,36 +666,38 @@ type projServerRow struct {
 	wantToken string
 }
 
-// projServerRows returns the rows; hubEnvRef is the ${VAR} spelling, whose
-// expansion makes the token the operator's rather than the file's.
+// projServerRows returns the rows; hubEnvRef is the ${VAR} spelling, which
+// the file named, so its value is the file's own token as a literal is.
 func projServerRows() []projServerRow {
-	const operatorToken = "s3cr3t-operator-token"
+	const envToken = "s3cr3t-env-token"
 	const hubEnvRef = "${HUB_TOKEN}"
 	return []projServerRow{
 		{name: "a literal token is the file's own and is accepted", token: "s3cr3t-toml-token", wantToken: "s3cr3t-toml-token"},
-		{name: "a ${VAR} token with the file's url is refused", token: hubEnvRef,
-			env: map[string]string{"HUB_TOKEN": operatorToken}, wantErr: helpers.ErrTokenDestinationFromFile,
+		{name: "a ${VAR} token is the file's own and is accepted with the file's url", token: hubEnvRef,
+			env: map[string]string{"HUB_TOKEN": envToken}, wantToken: envToken},
+		{name: "an exported server token is the operator's, refused beside the file's url",
+			env: map[string]string{"ANSIBLE_GALAXY_SERVER_HUB_TOKEN": envToken}, wantErr: helpers.ErrTokenDestinationFromFile,
 			wantMsg: "galaxy server token destination came from a configuration file: " +
 				"server \"hub\" (https://hub.example:443) in galaxy.toml"},
-		{name: "the documented remedy puts the address on the operator's channel", token: hubEnvRef,
-			env:       map[string]string{"HUB_TOKEN": operatorToken, "ANSIBLE_GALAXY_SERVER_HUB_URL": "https://hub.example"},
-			wantToken: operatorToken},
 	}
 }
 
 // TestProjectServers pins [[tool.go-galaxy.servers]] through install's flag
-// set: the entry is the server list, a literal token is the file's own, and a
-// ${VAR} token is the operator's, refused beside the file's url.
+// set: the entry is the server list, its token is the file's own whether
+// literal or ${VAR}, and an exported server token is refused beside its url.
 func TestProjectServers(t *testing.T) {
 	for _, row := range projServerRows() {
 		t.Run(row.name, func(t *testing.T) {
 			projSetup(t, "")
-			projUnsetEnv(t, "HUB_TOKEN", "ANSIBLE_GALAXY_SERVER_HUB_URL")
+			projUnsetEnv(t, "HUB_TOKEN", "ANSIBLE_GALAXY_SERVER_HUB_URL", "ANSIBLE_GALAXY_SERVER_HUB_TOKEN")
 			for key, value := range row.env {
 				t.Setenv(key, value)
 			}
-			projWriteTOML(t, helpers.RequirementsTOMLName,
-				fmt.Sprintf("\n[[tool.go-galaxy.servers]]\nid = \"hub\"\nurl = \"https://hub.example\"\ntoken = %q\n", row.token))
+			entry := "\n[[tool.go-galaxy.servers]]\nid = \"hub\"\nurl = \"https://hub.example\"\n"
+			if row.token != "" {
+				entry += fmt.Sprintf("token = %q\n", row.token)
+			}
+			projWriteTOML(t, helpers.RequirementsTOMLName, entry)
 
 			cfg, err := buildConfigFor(t, "install", projInstallFlags(), nil)
 			if row.wantErr != nil {

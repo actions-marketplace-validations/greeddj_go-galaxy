@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
-	"path"
 	"slices"
 	"strings"
 
@@ -49,7 +48,7 @@ func buildLockfile(
 		}
 		entry, err := galaxyLockfileEntry(ctx, deps, fqdn, col, graph)
 		if err != nil {
-			return nil, fmt.Errorf("lockfile: %s: %w", fqdn, err)
+			return nil, &galaxyEntryError{fqdn: fqdn, err: err}
 		}
 		entries = append(entries, entry)
 	}
@@ -61,6 +60,22 @@ func buildLockfile(
 	}, nil
 }
 
+// galaxyEntryError is buildLockfile failing to render fqdn's Galaxy entry. It
+// carries fqdn so lock can tell a kept pin its server no longer serves, which
+// a solve resolves anew, from every other failure.
+type galaxyEntryError struct {
+	err  error
+	fqdn string
+}
+
+func (e *galaxyEntryError) Error() string {
+	return "lockfile: " + e.fqdn + ": " + e.err.Error()
+}
+
+func (e *galaxyEntryError) Unwrap() error {
+	return e.err
+}
+
 // galaxyLockfileEntry renders a Galaxy collection's pin from its version
 // metadata: the sha256 and download URL a frozen install then trusts, each
 // refused here if it could not be, before anything is written.
@@ -69,7 +84,9 @@ func galaxyLockfileEntry(
 ) (lockfile.Entry, error) {
 	meta, err := loadCollectionMetadata(ctx, deps, col)
 	if err != nil {
-		return lockfile.Entry{}, err
+		// A 404 means the server no longer has what the resolve, perhaps a
+		// replayed one, named: the source lacks it, as the solver reports.
+		return lockfile.Entry{}, notPublishedError(err, fqdn, col.Version)
 	}
 	// An empty sha is kept: verifyPinnedSHA reads it as no pin, for
 	// digest-less servers.
@@ -81,7 +98,7 @@ func galaxyLockfileEntry(
 	if err != nil {
 		return lockfile.Entry{}, err
 	}
-	if err := checkServerArtifactURL(col, lockedServerBase(deps.cfg, col.Source), downloadURL); err != nil {
+	if err := checkDownloadURLOrigin(lockedServerBase(deps.cfg, col.Source), downloadURL); err != nil {
 		return lockfile.Entry{}, err
 	}
 	return lockfile.Entry{
@@ -127,24 +144,20 @@ func lockedServerBase(cfg *config.Config, source string) string {
 	return candidate.base
 }
 
-// checkServerArtifactURL holds a locked download URL to its server's own
-// artifact - that server's origin, a path ending in the artifact's file name -
-// since the bytes land in the cache slot every later install of it reads.
-func checkServerArtifactURL(col collection, server, downloadURL string) error {
+// checkDownloadURLOrigin holds a locked download URL to its server's origin,
+// since the bytes land in the cache slot every later install of it reads; the
+// path is free, and checkLockedArtifactIdentity judges what it served instead.
+func checkDownloadURLOrigin(server, downloadURL string) error {
 	want, ok := parsedOrigin(server)
 	if !ok {
-		return fmt.Errorf("%w: its server %q is not an absolute URL", helpers.ErrDownloadURLNotServerArtifact, helpers.URLForMessage(server))
+		return fmt.Errorf("%w: its server %q is not an absolute URL", helpers.ErrDownloadURLOffServerOrigin, helpers.URLForMessage(server))
 	}
 	u, err := url.Parse(downloadURL)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("%w: %q is not an absolute URL", helpers.ErrDownloadURLNotServerArtifact, helpers.URLForMessage(downloadURL))
+		return fmt.Errorf("%w: %q is not an absolute URL", helpers.ErrDownloadURLOffServerOrigin, helpers.URLForMessage(downloadURL))
 	}
 	if got := helpers.Origin(u); got != want {
-		return fmt.Errorf("%w: its origin %s is not its server's %s", helpers.ErrDownloadURLNotServerArtifact, got, want)
-	}
-	filename := helpers.ArtifactFilename(col.Namespace, col.Name, col.Version)
-	if !strings.HasSuffix(u.Path, "/"+filename) {
-		return fmt.Errorf("%w: %q does not end in /%s", helpers.ErrDownloadURLNotServerArtifact, helpers.URLForMessage(downloadURL), filename)
+		return fmt.Errorf("%w: its origin %s is not its server's %s", helpers.ErrDownloadURLOffServerOrigin, got, want)
 	}
 	return nil
 }
@@ -251,17 +264,15 @@ func resolveFromLockfile(
 }
 
 // checkLockedDownloadURLs holds every Galaxy entry's download_url to its
-// server's own artifact, which lockfile.Load cannot judge: an entry's server
-// may be a server_list id, and resolving one takes this run's configuration.
+// server's origin, which lockfile.Load cannot judge: an entry's server may be
+// a server_list id, and resolving one takes this run's configuration.
 func checkLockedDownloadURLs(cfg *config.Config, byFQDN map[string]lockfile.Entry) error {
 	for _, fqdn := range slices.Sorted(maps.Keys(byFQDN)) {
 		e := byFQDN[fqdn]
 		if !e.IsGalaxy() {
 			continue
 		}
-		ns, name, _ := helpers.SplitFQDN(fqdn)
-		col := collection{Namespace: ns, Name: name, Version: e.Version}
-		if err := checkServerArtifactURL(col, lockedServerBase(cfg, e.Source), e.DownloadURL); err != nil {
+		if err := checkDownloadURLOrigin(lockedServerBase(cfg, e.Source), e.DownloadURL); err != nil {
 			return fmt.Errorf("%w: %s: %w", helpers.ErrLockfileInvalid, fqdn, err)
 		}
 	}
@@ -287,36 +298,45 @@ func indexLockfile(lf *lockfile.File, cfg *config.Config) (map[string]lockfile.E
 }
 
 func verifyRootsAgainstLockfile(roots []collection, byFQDN map[string]lockfile.Entry) error {
-	for _, root := range roots {
-		if root.isGit() {
-			if err := verifyGitRootAgainstLockfile(root, byFQDN); err != nil {
-				return err
-			}
-			continue
+	gitMatches, err := matchGitRoots(roots, slices.Collect(maps.Values(byFQDN)))
+	if err != nil {
+		return err
+	}
+	for i, root := range roots {
+		switch {
+		case root.isGit():
+			err = gitMatches[i].Err()
+		case root.isURL():
+			err = verifyURLRootAgainstLockfile(root, byFQDN)
+		default:
+			err = verifyGalaxyRootAgainstLockfile(root, byFQDN)
 		}
-		if root.isURL() {
-			if err := verifyURLRootAgainstLockfile(root, byFQDN); err != nil {
-				return err
-			}
-			continue
-		}
-		fqdn := fmt.Sprintf("%s.%s", root.Namespace, root.Name)
-		entry, ok := byFQDN[fqdn]
-		if !ok {
-			return fmt.Errorf("%w: root %s missing", helpers.ErrLockfileMismatch, fqdn)
-		}
-		constraint := root.Constraint
-		if constraint == "" {
-			constraint = root.Version
-		}
-		ok, err := constraintSatisfied(entry.Version, constraint)
 		if err != nil {
-			return fmt.Errorf("%w: root %s: %s", helpers.ErrLockfileMismatch, fqdn, err.Error())
+			return err
 		}
-		if !ok {
-			return fmt.Errorf("%w: root %s constraint %q not satisfied by lockfile %s",
-				helpers.ErrLockfileMismatch, fqdn, constraint, entry.Version)
-		}
+	}
+	return nil
+}
+
+// verifyGalaxyRootAgainstLockfile requires the Galaxy root's entry and a locked
+// version its constraint, or else its version, allows.
+func verifyGalaxyRootAgainstLockfile(root collection, byFQDN map[string]lockfile.Entry) error {
+	fqdn := fmt.Sprintf("%s.%s", root.Namespace, root.Name)
+	entry, ok := byFQDN[fqdn]
+	if !ok {
+		return fmt.Errorf("%w: root %s missing", helpers.ErrLockfileMismatch, fqdn)
+	}
+	constraint := root.Constraint
+	if constraint == "" {
+		constraint = root.Version
+	}
+	ok, err := constraintSatisfied(entry.Version, constraint)
+	if err != nil {
+		return fmt.Errorf("%w: root %s: %s", helpers.ErrLockfileMismatch, fqdn, err.Error())
+	}
+	if !ok {
+		return fmt.Errorf("%w: root %s constraint %q not satisfied by lockfile %s",
+			helpers.ErrLockfileMismatch, fqdn, constraint, entry.Version)
 	}
 	return nil
 }
@@ -352,51 +372,32 @@ func materializeLockfile(byFQDN map[string]lockfile.Entry, lockedURLs bool) (map
 	return resolved, graph, nil
 }
 
-// verifyGitRootAgainstLockfile requires a git entry from the root's repository
-// under its subdir, every such entry locked from the root's ref (a changed ref
-// is a mismatch even at the same commit), and a named root's own fqdn.
-func verifyGitRootAgainstLockfile(root collection, byFQDN map[string]lockfile.Entry) error {
-	loc, err := root.gitLocator()
-	if err != nil {
-		return err
-	}
-	display := helpers.URLForMessage(loc.URL)
-	matched := 0
-	for fqdn, entry := range byFQDN {
-		if !lockedFromGitRoot(entry, loc) {
+// matchGitRoots matches the git roots of roots to the git entries among entries
+// by lockfile.MatchGitRequirements, the one place a git root finds its entries;
+// the result is aligned with roots, a root that is not git left zero.
+func matchGitRoots(roots []collection, entries []lockfile.Entry) ([]lockfile.GitMatch, error) {
+	reqs := make([]lockfile.GitRequirement, 0, len(roots))
+	at := make([]int, 0, len(roots))
+	for i, root := range roots {
+		if !root.isGit() {
 			continue
 		}
-		if entry.Ref != root.Ref {
-			return fmt.Errorf("%w: git root %s locked from ref %q, requirements ask for %q",
-				helpers.ErrLockfileMismatch, display, entry.Ref, root.Ref)
+		loc, err := root.gitLocator()
+		if err != nil {
+			return nil, err
 		}
-		matched++
-		if root.Namespace != "" && fqdn == root.Namespace+"."+root.Name {
-			return nil
+		req := lockfile.GitRequirement{URL: loc.URL, Subdir: loc.Subdir, Ref: root.Ref}
+		if root.Namespace != "" || root.Name != "" {
+			req.FQDN = root.fqdn()
 		}
+		reqs = append(reqs, req)
+		at = append(at, i)
 	}
-	return gitRootUnmatched(root, display, matched)
-}
-
-// lockedFromGitRoot reports whether entry is a git entry locked from loc's
-// repository under loc's subdir (itself or an immediate child).
-func lockedFromGitRoot(entry lockfile.Entry, loc gitsource.Locator) bool {
-	return entry.IsGit() && entry.Source == loc.URL && subdirWithin(entry.Subdir, loc.Subdir)
-}
-
-// gitRootUnmatched decides a git root whose own fqdn no entry carried: no entry
-// from the repository is a mismatch, so is a named root, and an unnamed root is
-// satisfied by any matched entry.
-func gitRootUnmatched(root collection, display string, matched int) error {
-	switch {
-	case matched == 0:
-		return fmt.Errorf("%w: git root %s has no lockfile entry", helpers.ErrLockfileMismatch, display)
-	case root.Namespace != "":
-		return fmt.Errorf("%w: git root %s has no lockfile entry for %s.%s",
-			helpers.ErrLockfileMismatch, display, root.Namespace, root.Name)
-	default:
-		return nil
+	matches := make([]lockfile.GitMatch, len(roots))
+	for k, match := range lockfile.MatchGitRequirements(reqs, entries) {
+		matches[at[k]] = match
 	}
+	return matches, nil
 }
 
 // verifyURLRootAgainstLockfile requires the entry locked from the root's URL,
@@ -421,19 +422,6 @@ func verifyURLRootAgainstLockfile(root collection, byFQDN map[string]lockfile.En
 	return fmt.Errorf("%w: url root %s has no lockfile entry", helpers.ErrLockfileMismatch, display)
 }
 
-// subdirWithin reports whether a locked entry's subdir is the root's own
-// subdir or an immediate child of it.
-func subdirWithin(entrySubdir, rootSubdir string) bool {
-	if entrySubdir == rootSubdir {
-		return true
-	}
-	parent := path.Dir(entrySubdir)
-	if parent == "." {
-		parent = ""
-	}
-	return parent == rootSubdir
-}
-
 func lockfileDepsToKeys(deps []string, byFQDN map[string]lockfile.Entry) []string {
 	if len(deps) == 0 {
 		return nil
@@ -447,20 +435,6 @@ func lockfileDepsToKeys(deps []string, byFQDN map[string]lockfile.Entry) []strin
 		out = append(out, fmt.Sprintf("%s@%s", dep, entry.Version))
 	}
 	return out
-}
-
-// lockDryRunBaseline loads the lockfile at path as a dry run's "before" side,
-// or nil when it is absent or unloadable (warned, never fatal, since a real
-// lock only overwrites it). lockCheck, whose verdict is that file, fails closed.
-func lockDryRunBaseline(runtime *infra.Infra, path string) *lockfile.File {
-	lf, err := lockfile.Load(path)
-	if err == nil {
-		return lf
-	}
-	if !lockfile.IsNotExist(err) {
-		runtime.Output.Warnf("Existing lockfile %s cannot be read (%v); reporting every collection as added", path, err)
-	}
-	return nil
 }
 
 // dryRunDiffPrefix and checkDiffPrefix lead reportLockfileDiff's summary line

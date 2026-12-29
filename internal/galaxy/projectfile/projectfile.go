@@ -1,6 +1,6 @@
 // Package projectfile decodes galaxy.toml, go-galaxy's own project file, into
-// the shapes the requirements and config packages judge. It is the module's
-// only importer of github.com/BurntSushi/toml, so a decode error is rendered here.
+// the shapes requirements and config judge, and Encode writes its [project]
+// table by hand. It alone imports BurntSushi/toml, so a decode error is rendered here.
 package projectfile
 
 import (
@@ -71,14 +71,13 @@ type S3Settings struct {
 }
 
 // ServerSetting is one [[tool.go-galaxy.servers]] entry. ValidateCerts is nil
-// when the key is absent; TokenExpanded reports that Token held a ${VAR}
-// reference, which makes the secret the operator's rather than the file's.
+// when the key is absent; a Token spelled as ${VAR} is still the file's own,
+// as a literal one is, since the file named the variable.
 type ServerSetting struct {
 	ValidateCerts *bool
 	ID            string
 	URL           string
 	Token         string
-	TokenExpanded bool
 }
 
 // envRefPattern is the one expansion form, as mimir's config reader spells
@@ -129,12 +128,12 @@ func Decode(data []byte) (Document, error) {
 // and each relative path resolved against the file's directory. An absent
 // file is empty settings; every other failure keeps the requirements sentinels.
 func LoadSettings(path string) (Settings, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // path is the operator's own project file.
+	data, err := readProjectFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return Settings{}, nil
 		}
-		return Settings{}, fmt.Errorf("%w: %w", helpers.ErrRequirementsUnreadable, err)
+		return Settings{}, err
 	}
 	doc, err := Decode(data)
 	if err != nil {
@@ -153,6 +152,20 @@ func LoadSettings(path string) (Settings, error) {
 	settings.CacheDir = resolvePath(dir, settings.CacheDir)
 	settings.MetricsFile = resolvePath(dir, settings.MetricsFile)
 	return settings, nil
+}
+
+// readProjectFile opens path only past helpers.CheckRegularRequirementsFile,
+// the gate requirements.Read applies too; absence stays a bare fs.ErrNotExist,
+// and any other read failure wraps helpers.ErrRequirementsUnreadable.
+func readProjectFile(path string) ([]byte, error) {
+	if err := helpers.CheckRegularRequirementsFile(path); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // path is the operator's own project file.
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %w", helpers.ErrRequirementsUnreadable, err)
+	}
+	return data, err
 }
 
 // resolvePath joins a relative p under dir; "" stays "" so an unset key
@@ -403,7 +416,6 @@ func expandSettings(settings Settings) (Settings, error) {
 	settings.S3 = expandS3(settings.S3, expand)
 	for i := range settings.Servers {
 		server := &settings.Servers[i]
-		server.TokenExpanded = envRefPattern.MatchString(server.Token)
 		server.ID, server.URL, server.Token = expand(server.ID), expand(server.URL), expand(server.Token)
 	}
 	if len(missing) > 0 {

@@ -19,6 +19,7 @@ import (
 	"github.com/greeddj/go-galaxy/internal/galaxy/gitsource"
 	"github.com/greeddj/go-galaxy/internal/galaxy/helpers"
 	"github.com/greeddj/go-galaxy/internal/galaxy/urlsource"
+	"github.com/greeddj/go-galaxy/internal/safeout"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -133,8 +134,13 @@ func ResolveDefaultPath(requirementsFile, override string) string {
 
 // Load parses and validates a lockfile. Every error either satisfies
 // IsNotExist or wraps helpers.ErrLockfileInvalid, never both and never neither:
-// LoadRequired, outdated and lock --dry-run tell absence from breakage by it.
+// LoadRequired, RequiredError, outdated and lock tell absence from breakage by it.
 func Load(path string) (*File, error) {
+	// Stat, following a symlink, refuses a fifo before an open that would block
+	// with no writer; a failed Stat passes, so the read reports absence as before.
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s is not a regular file", helpers.ErrLockfileInvalid, path)
+	}
 	//nolint:gosec // path is user-provided lockfile location.
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -228,9 +234,15 @@ func (f *File) canonicalClone() *File {
 }
 
 // validate rejects a duplicate or malformed name, a non-exact version (a
-// --frozen install would then take the server's highest), a source with
-// userinfo, a malformed git or url pin, and an entry its schema predates.
+// --frozen install would take the server's highest), userinfo or a control
+// character in a source, a bad or contradictory pin, an entry its schema predates.
 func (f *File) validate() error {
+	// The server and a Galaxy source are printed as written, in the --check
+	// diff and lock's warnings, so a line break or terminal control in one
+	// would forge output; neither is ever printed in the refusal.
+	if hasUnsafeRune(f.Server) {
+		return fmt.Errorf("%w: server carries a control character", helpers.ErrLockfileInvalid)
+	}
 	seen := make(map[string]struct{}, len(f.Collections))
 	for _, e := range f.Collections {
 		if _, dup := seen[e.Name]; dup {
@@ -245,17 +257,36 @@ func (f *File) validate() error {
 		if !helpers.IsExactVersion(e.Version) {
 			return fmt.Errorf("%w: %s: version %q is not an exact version", helpers.ErrLockfileInvalid, e.Name, e.Version)
 		}
-		// The source itself is never printed: it is what carries the password,
-		// and this message reaches stderr and a CI log. The name is safe to
-		// print by the check above.
-		if sourceHasUserinfo(e.Source) {
-			return fmt.Errorf("%w: %s: %w", helpers.ErrLockfileInvalid, e.Name, helpers.ErrGalaxyServerURLUserinfo)
+		// The name is safe to print by the check above; the source never is.
+		if err := checkEntrySource(e); err != nil {
+			return err
 		}
 		if err := validateEntryType(e, f.SchemaVersion); err != nil {
 			return err
 		}
 	}
+	if err := checkURLSourcesUnique(f.Collections); err != nil {
+		return err
+	}
 	return f.validateRoles()
+}
+
+// checkURLSourcesUnique refuses two url entries locked from one source: one
+// tarball is one collection, and --frozen finds a url root's entry by source
+// alone. Only the names are printed, since a source's query may be a secret.
+func checkURLSourcesUnique(entries []Entry) error {
+	byURL := make(map[string]string)
+	for _, e := range entries {
+		if !e.IsURL() {
+			continue
+		}
+		if first, dup := byURL[e.Source]; dup {
+			return fmt.Errorf("%w: %s: url entry locked from the same source as %s; one tarball is one collection",
+				helpers.ErrLockfileInvalid, e.Name, first)
+		}
+		byURL[e.Source] = e.Name
+	}
+	return nil
 }
 
 // checkEntryName holds a url entry's name, read from its artifact's own
@@ -321,6 +352,11 @@ func validateGalaxyEntry(e Entry, schema int) error {
 	if reason := downloadURLProblem(e.DownloadURL); reason != "" {
 		return fmt.Errorf("%w: %s: %s", helpers.ErrLockfileInvalid, e.Name, reason)
 	}
+	// Empty is a digest-less server's pin; anything else must be what lock
+	// writes, or a hand-edited pin would surface only as an install mismatch.
+	if e.SHA256 != "" && !helpers.IsSHA256Hex(e.SHA256) {
+		return fmt.Errorf("%w: %s: sha256 is not 64 lowercase hex digits", helpers.ErrLockfileInvalid, e.Name)
+	}
 	return nil
 }
 
@@ -355,22 +391,37 @@ func downloadURLPartProblem(u *url.URL, raw string) string {
 }
 
 // gitEntryProblem returns why a git entry's source, ref, commit, subdir or
-// sha256 is refused, or "" when every field is canonical.
+// sha256 is refused, or "" when every field is canonical. The source answers to
+// gitsource.ParseURL alone, which refuses a credential and requires an ssh user.
 func gitEntryProblem(e Entry) string {
 	if u, err := gitsource.ParseURL(e.Source); err != nil || u.String() != e.Source {
 		return "source is not a canonical git repository URL"
 	}
-	if ref, err := gitsource.ParseRef(e.Ref); err != nil || e.Ref == "" || ref.Name != e.Ref {
-		return fmt.Sprintf("ref %q is not a canonical git ref", e.Ref)
-	}
-	if !gitsource.IsCommitHash(e.Commit) {
-		return fmt.Sprintf("commit %q is not a lowercase 40-hex commit", e.Commit)
+	if reason := refCommitProblem(e.Ref, e.Commit); reason != "" {
+		return reason
 	}
 	if subdir, err := gitsource.ParseSubdir(e.Subdir); err != nil || subdir != e.Subdir {
 		return fmt.Sprintf("subdir %q is not a canonical subdir", e.Subdir)
 	}
 	if e.SHA256 != "" {
 		return "a git entry carries no sha256"
+	}
+	return ""
+}
+
+// refCommitProblem judges the ref and commit of a git-sourced pin: a canonical
+// ref, a lowercase 40-hex commit, and a commit ref at that same commit, since
+// --frozen checks a git ref against the requirement and installs the commit.
+func refCommitProblem(rawRef, commit string) string {
+	ref, err := gitsource.ParseRef(rawRef)
+	if err != nil || rawRef == "" || ref.Name != rawRef {
+		return fmt.Sprintf("ref %q is not a canonical git ref", rawRef)
+	}
+	if !gitsource.IsCommitHash(commit) {
+		return fmt.Sprintf("commit %q is not a lowercase 40-hex commit", commit)
+	}
+	if ref.IsCommit() && ref.Name != commit {
+		return fmt.Sprintf("ref %q is a commit and differs from commit %q", rawRef, commit)
 	}
 	return ""
 }
@@ -404,6 +455,25 @@ func sourceHasUserinfo(source string) bool {
 	return parsed.User != nil
 }
 
+// checkEntrySource refuses userinfo in a Galaxy or url source, gitEntryProblem
+// alone judging a git one since an ssh URL names its user, and a control
+// character in any; no source is printed, as it may carry the password.
+func checkEntrySource(e Entry) error {
+	if !e.IsGit() && sourceHasUserinfo(e.Source) {
+		return fmt.Errorf("%w: %s: %w", helpers.ErrLockfileInvalid, e.Name, helpers.ErrGalaxyServerURLUserinfo)
+	}
+	if hasUnsafeRune(e.Source) {
+		return fmt.Errorf("%w: %s: source carries a control character", helpers.ErrLockfileInvalid, e.Name)
+	}
+	return nil
+}
+
+// hasUnsafeRune reports whether s carries a rune safeout would not print, a
+// line break included: a value printed as written must hold none.
+func hasUnsafeRune(s string) bool {
+	return strings.ContainsFunc(s, safeout.IsUnsafeRune)
+}
+
 // IsNotExist reports whether err indicates the lockfile is missing.
 func IsNotExist(err error) bool {
 	return errors.Is(err, fs.ErrNotExist)
@@ -414,14 +484,20 @@ func IsNotExist(err error) bool {
 // fs.ErrNotExist exits 2. A caller that falls back on absence uses Load.
 func LoadRequired(path string) (*File, error) {
 	f, err := Load(path)
-	switch {
-	case err == nil:
-		return f, nil
-	case IsNotExist(err):
-		return nil, fmt.Errorf("%w: %s", helpers.ErrLockfileMissing, path)
-	default:
-		return nil, err
+	if err != nil {
+		return nil, RequiredError(path, err)
 	}
+	return f, nil
+}
+
+// RequiredError is the error LoadRequired returns for Load's err at path, for
+// a caller that read the file once with Load and only later needs it; a nil
+// err stays nil.
+func RequiredError(path string, err error) error {
+	if IsNotExist(err) {
+		return fmt.Errorf("%w: %s", helpers.ErrLockfileMissing, path)
+	}
+	return err
 }
 
 // canonicalize sorts the entries, roles and their deps, and sets the schema

@@ -22,6 +22,7 @@ import (
 	cacheManager "github.com/greeddj/go-galaxy/internal/galaxy/cache"
 	"github.com/greeddj/go-galaxy/internal/galaxy/config"
 	"github.com/greeddj/go-galaxy/internal/galaxy/extracted"
+	"github.com/greeddj/go-galaxy/internal/galaxy/extractmarker"
 	"github.com/greeddj/go-galaxy/internal/galaxy/helpers"
 	"github.com/greeddj/go-galaxy/internal/galaxy/infra"
 	"github.com/greeddj/go-galaxy/internal/galaxy/store"
@@ -35,7 +36,7 @@ type noopPrinter struct{}
 func (noopPrinter) Printf(string, ...any)                        {}
 func (noopPrinter) PersistentPrintf(string, ...any)              {}
 func (noopPrinter) Okf(string, ...any)                           {}
-func (noopPrinter) OkVersionf(string, string, ...any)            {}
+func (noopPrinter) OkVersionf(string, string, string, ...any)    {}
 func (noopPrinter) Updatef(string, ...any)                       {}
 func (noopPrinter) Errorf(string, ...any)                        {}
 func (noopPrinter) ErrorVersionf(string, string, string, ...any) {}
@@ -51,6 +52,7 @@ type recordingPrinter struct {
 
 	warnings []string
 	prints   []string
+	results  []string
 	errs     []string
 	mu       sync.Mutex
 }
@@ -65,6 +67,13 @@ func (p *recordingPrinter) Printf(format string, args ...any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.prints = append(p.prints, fmt.Sprintf(format, args...))
+}
+
+// PersistentPrintf records a result line, the tier --quiet keeps.
+func (p *recordingPrinter) PersistentPrintf(format string, args ...any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.results = append(p.results, fmt.Sprintf(format, args...))
 }
 
 func (p *recordingPrinter) Errorf(format string, args ...any) {
@@ -85,11 +94,12 @@ func (p *recordingPrinter) hasWarningContaining(substr string) bool {
 	return false
 }
 
-// hasPrintContaining reports whether any recorded Printf line contains substr.
-func (p *recordingPrinter) hasPrintContaining(substr string) bool {
+// hasResultContaining reports whether any recorded PersistentPrintf line
+// contains substr; a report line sent through Printf is not found.
+func (p *recordingPrinter) hasResultContaining(substr string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, line := range p.prints {
+	for _, line := range p.results {
 		if strings.Contains(line, substr) {
 			return true
 		}
@@ -344,8 +354,9 @@ func openTestWorkspace(t *testing.T, collectionsPath string) workspace {
 	return workspace{root: root, fsys: root.FS(), path: collectionsPath}
 }
 
-// seedInstallTree writes ns.name@1.0.0's MANIFEST.json under
-// <downloadPath>/ansible_collections/ns/name and returns that install dir.
+// seedInstallTree writes ns.name@1.0.0 under <downloadPath>/ansible_collections
+// as this tool installs it, MANIFEST.json and extract marker, and returns the
+// install dir.
 func seedInstallTree(t *testing.T, downloadPath string) string {
 	t.Helper()
 	installDir := filepath.Join(downloadPath, "ansible_collections", "ns", "name")
@@ -356,7 +367,42 @@ func seedInstallTree(t *testing.T, downloadPath string) string {
 	if err := os.WriteFile(manifestPath, []byte(testManifestJSON), helpers.FileMod); err != nil {
 		t.Fatalf("failed to write MANIFEST.json: %v", err)
 	}
+	markCollectionInstalled(t, downloadPath, "ns", "name", "1.0.0")
 	return installDir
+}
+
+// testCollectionMarkerSHA is the digest every seeded collection's extract
+// marker names; cleanup takes any sha-shaped one whose tally matches.
+const testCollectionMarkerSHA = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+
+// markCollectionInstalled writes the extract marker this tool leaves in
+// ns.name@version's .info directory under root, tallying the tree as it stands
+// then: the evidence cleanup removes by, so it is written once the tree is final.
+func markCollectionInstalled(t *testing.T, root, ns, name, version string) {
+	t.Helper()
+	writeCollectionMarker(t, root, ns, name, filepath.Join("ansible_collections", fmt.Sprintf("%s.%s-%s.info", ns, name, version)))
+}
+
+// writeCollectionMarker writes, in dir under root, the extract marker install
+// would write for ansible_collections/ns/name as it stands now.
+func writeCollectionMarker(t *testing.T, root, ns, name, dir string) {
+	t.Helper()
+	osRoot, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("failed to open %s: %v", root, err)
+	}
+	defer func() { _ = osRoot.Close() }()
+	tally, err := extractmarker.Scan(osRoot, filepath.ToSlash(filepath.Join("ansible_collections", ns, name)))
+	if err != nil {
+		t.Fatalf("failed to tally %s.%s: %v", ns, name, err)
+	}
+	if err := osRoot.MkdirAll(dir, helpers.DirMod); err != nil {
+		t.Fatalf("failed to create %s: %v", dir, err)
+	}
+	marker := filepath.Join(dir, helpers.ExtractMarkerPrefix+testCollectionMarkerSHA)
+	if err := osRoot.WriteFile(marker, []byte(extractmarker.Format(tally)), helpers.FileMod); err != nil {
+		t.Fatalf("failed to write marker of %s.%s: %v", ns, name, err)
+	}
 }
 
 // writeCorruptRegistry writes unparseable bytes directly at the project
@@ -513,7 +559,7 @@ func TestRemoveUnusedCannotForgeAReportLine(t *testing.T) {
 
 	// Checked first: a raw newline in any recorded line is the forged-line
 	// defect itself, reported before its downstream symptoms.
-	for _, line := range append(append([]string{}, printer.warnings...), printer.prints...) {
+	for _, line := range append(append(append([]string{}, printer.warnings...), printer.prints...), printer.results...) {
 		if strings.Contains(line, "\n") {
 			t.Fatalf("recorded output line contains a raw newline, forged-line defect is not closed: %q", line)
 		}
@@ -537,8 +583,8 @@ func TestRemoveUnusedCannotForgeAReportLine(t *testing.T) {
 	if _, err := os.Stat(ordinaryManifest); !os.IsNotExist(err) {
 		t.Fatalf("expected the ordinary, unreferenced collection to be removed, stat error: %v", err)
 	}
-	if !printer.hasPrintContaining("Removed ns.ordinary@1.0.0") {
-		t.Fatalf("expected a removal report line for ns.ordinary@1.0.0, got prints: %v", printer.prints)
+	if !printer.hasResultContaining("Removed ns.ordinary@1.0.0") {
+		t.Fatalf("expected a removal report line for ns.ordinary@1.0.0, got results: %v", printer.results)
 	}
 }
 
@@ -672,31 +718,49 @@ func TestStartFailsOnUnreadableRequirementsCorrupt(t *testing.T) {
 	assertManifestSurvives(t, installDir)
 }
 
-// TestStartToleratesMissingRequirementsAsStaleEntry pins that a requirements
-// file that no longer exists is a stale entry, warned about and contributing no
-// roots; only a present but unreadable file has unknown roots and aborts.
-func TestStartToleratesMissingRequirementsAsStaleEntry(t *testing.T) {
+// TestStartRefusesAProjectLeftWithNothingToRead pins that a recorded file gone
+// from a directory that remains, with no stand-in beside it, stops the run and
+// the dry run alike before anything is removed, naming the project.
+func TestStartRefusesAProjectLeftWithNothingToRead(t *testing.T) {
+	t.Parallel()
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dry-run=%v", dryRun), func(t *testing.T) {
+			t.Parallel()
+			cacheDir := t.TempDir()
+			downloadPath := t.TempDir()
+			installDir := seedInstallTree(t, downloadPath)
+			projectDir := t.TempDir()
+			registerCleanupProjectAt(t, cacheDir, downloadPath, filepath.Join(projectDir, "requirements.yml"))
+
+			err := Start(t.Context(), &config.Config{CacheDir: cacheDir, DryRun: dryRun}, newTestRuntime())
+			if !errors.Is(err, helpers.ErrProjectRequirementsMissing) || !strings.Contains(err.Error(), `"proj"`) {
+				t.Fatalf("Start error = %v, want ErrProjectRequirementsMissing naming the project", err)
+			}
+			assertManifestSurvives(t, installDir)
+		})
+	}
+}
+
+// TestStartKeepsNothingForAVanishedProject pins that a project whose directory
+// is gone, the way a project leaves, keeps nothing: one warning, and its
+// install in a collections path that remains is removed.
+func TestStartKeepsNothingForAVanishedProject(t *testing.T) {
 	t.Parallel()
 	cacheDir := t.TempDir()
 	downloadPath := t.TempDir()
 	installDir := seedInstallTree(t, downloadPath)
-
-	reqPath := filepath.Join(t.TempDir(), "does-not-exist.yml")
-	registerCleanupProjectAt(t, cacheDir, downloadPath, reqPath)
+	projectDir := filepath.Join(t.TempDir(), "gone")
+	registerCleanupProjectAt(t, cacheDir, downloadPath, filepath.Join(projectDir, "requirements.yml"))
 
 	printer := &recordingPrinter{}
-	runtime := newTestRuntimeWith(printer)
-	cfg := &config.Config{CacheDir: cacheDir, DryRun: false}
-
-	if err := Start(t.Context(), cfg, runtime); err != nil {
-		t.Fatalf("expected Start to succeed with a stale (missing) requirements file, got %v", err)
+	if err := Start(t.Context(), &config.Config{CacheDir: cacheDir}, newTestRuntimeWith(printer)); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
-	if !printer.hasWarningContaining("no longer exists") {
-		t.Fatalf("expected a warning about the missing requirements file, got: %v", printer.warnings)
+	if !printer.hasWarningContaining("no longer exists; it keeps nothing") {
+		t.Fatalf("expected the vanished-project warning, got: %v", printer.warnings)
 	}
-	manifestPath := filepath.Join(installDir, "MANIFEST.json")
-	if _, statErr := os.Stat(manifestPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected the unreferenced install to still be removed despite the stale entry, stat error: %v", statErr)
+	if _, statErr := os.Stat(filepath.Join(installDir, "MANIFEST.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected the vanished project's install to be removed, stat error: %v", statErr)
 	}
 }
 
@@ -752,7 +816,7 @@ func buildNonRegularRequirementsFixture(
 	return gatedInstallDir, otherInstallDir
 }
 
-// TestStartAbortsOnFifoRequirementsFile pins loadRequirements's regular-file
+// TestStartAbortsOnFifoRequirementsFile pins requirements.Read's regular-file
 // gate: a named pipe aborts with ErrProjectRequirementsUnreadable instead of
 // blocking in open() with the lock held. Start is bounded so a regression fails.
 func TestStartAbortsOnFifoRequirementsFile(t *testing.T) {
@@ -1063,6 +1127,9 @@ func seedExtractedDir(t *testing.T, cacheDir, sha string) {
 func recordAbsentWorkspaceProject(t *testing.T, cfg *config.Config, runtime *infra.Infra, downloadPath string) {
 	t.Helper()
 	reqPath := filepath.Join(t.TempDir(), "requirements.yml")
+	if err := os.WriteFile(reqPath, []byte("collections: []\n"), helpers.FileMod); err != nil {
+		t.Fatalf("failed to write requirements file: %v", err)
+	}
 	backend, err := cacheBackend.New(cfg, runtime)
 	if err != nil {
 		t.Fatalf("failed to build backend to record project: %v", err)
@@ -1075,7 +1142,8 @@ func recordAbsentWorkspaceProject(t *testing.T, cfg *config.Config, runtime *inf
 			t.Errorf("failed to close backend after recording project: %v", err)
 		}
 	}()
-	if err := backend.RecordProject(t.Context(), reqPath, downloadPath, ""); err != nil {
+	run := store.ProjectRun{RequirementsFile: reqPath, CollectionsPath: downloadPath, Installs: true}
+	if err := backend.RecordProject(t.Context(), run); err != nil {
 		t.Fatalf("failed to record project: %v", err)
 	}
 }
@@ -1285,6 +1353,9 @@ func TestScanIgnoresNestedManifest(t *testing.T) {
 	if err := os.WriteFile(nestedManifestPath, []byte(nestedManifest), helpers.FileMod); err != nil {
 		t.Fatalf("failed to write nested manifest: %v", err)
 	}
+	// Marked again so the tally counts the fixture, as an install of a tarball
+	// carrying it would.
+	markCollectionInstalled(t, downloadPath, "ns", "name", "1.0.0")
 
 	reqPath := filepath.Join(t.TempDir(), "requirements.yml")
 	if err := os.WriteFile(reqPath, []byte("collections:\n  - ns.name\n"), helpers.FileMod); err != nil {
@@ -1424,9 +1495,9 @@ func TestReportsCorruptManifest(t *testing.T) {
 	}
 }
 
-// seedManifestAt writes a MANIFEST.json for ns.name@version under
-// <root>/ansible_collections/<ns>/<name>, for tests that need more than one
-// distinct installed collection under the same collections root.
+// seedManifestAt installs ns.name@version under <root>/ansible_collections as
+// seedManifestWithDeps does, for tests that need more than one distinct
+// installed collection under the same collections root.
 func seedManifestAt(t *testing.T, root, ns, name, version string) {
 	t.Helper()
 	seedManifestWithDeps(t, root, ns, name, version, nil)
@@ -1452,8 +1523,8 @@ func manifestJSON(ns, name, version string, deps map[string]string) string {
 }
 
 // seedManifestWithDeps writes a MANIFEST.json for ns.name@version, with an
-// optional declared dependencies map, under
-// <root>/ansible_collections/<ns>/<name>.
+// optional declared dependencies map, under <root>/ansible_collections/<ns>/
+// <name>, and the extract marker that makes it this tool's install.
 func seedManifestWithDeps(t *testing.T, root, ns, name, version string, deps map[string]string) {
 	t.Helper()
 	installDir := filepath.Join(root, "ansible_collections", ns, name)
@@ -1464,6 +1535,7 @@ func seedManifestWithDeps(t *testing.T, root, ns, name, version string, deps map
 	if err := os.WriteFile(filepath.Join(installDir, "MANIFEST.json"), []byte(manifest), helpers.FileMod); err != nil {
 		t.Fatalf("failed to write manifest for %s.%s: %v", ns, name, err)
 	}
+	markCollectionInstalled(t, root, ns, name, version)
 }
 
 // assertManifestPresentAt fails the test unless the MANIFEST.json for
@@ -1586,14 +1658,14 @@ func TestDryRunReportsExtractedSweep(t *testing.T) {
 	// Secondary assertion: the report accurately reflects what a real run
 	// would sweep - both the unreachable key's SHA and the true orphan, but
 	// not the reachable, kept key's SHA.
-	if !printer.hasPrintContaining("sha-would-remove") {
-		t.Fatalf("expected a would-sweep report for sha-would-remove, got prints: %v", printer.prints)
+	if !printer.hasResultContaining("sha-would-remove") {
+		t.Fatalf("expected a would-sweep report for sha-would-remove, got results: %v", printer.results)
 	}
-	if !printer.hasPrintContaining("sha-orphan") {
-		t.Fatalf("expected a would-sweep report for sha-orphan, got prints: %v", printer.prints)
+	if !printer.hasResultContaining("sha-orphan") {
+		t.Fatalf("expected a would-sweep report for sha-orphan, got results: %v", printer.results)
 	}
-	if printer.hasPrintContaining("sha-keep") {
-		t.Fatalf("expected no would-sweep report for the reachable, kept sha-keep, got prints: %v", printer.prints)
+	if printer.hasResultContaining("sha-keep") {
+		t.Fatalf("expected no would-sweep report for the reachable, kept sha-keep, got results: %v", printer.results)
 	}
 }
 
@@ -1625,11 +1697,11 @@ func TestDryRunReportsExtractedSweepExcludesWarmedSha(t *testing.T) {
 
 	// Secondary assertion: the report never names a warmed, kept sha, but
 	// still names the true orphan.
-	if printer.hasPrintContaining("sha-warmed") {
-		t.Fatalf("expected no would-sweep report for the warmed sha-warmed, got prints: %v", printer.prints)
+	if printer.hasResultContaining("sha-warmed") {
+		t.Fatalf("expected no would-sweep report for the warmed sha-warmed, got results: %v", printer.results)
 	}
-	if !printer.hasPrintContaining("sha-orphan") {
-		t.Fatalf("expected a would-sweep report for sha-orphan, got prints: %v", printer.prints)
+	if !printer.hasResultContaining("sha-orphan") {
+		t.Fatalf("expected a would-sweep report for sha-orphan, got results: %v", printer.results)
 	}
 }
 
@@ -1666,12 +1738,12 @@ func TestDryRunReportsLegacyArtifactSweep(t *testing.T) {
 		t.Fatalf("expected dry-run to delete nothing, but the legacy artifact is gone: %v", err)
 	}
 	legacyKey := legacyArtifactKey("ns", "name", "1.0.0")
-	if !printer.hasPrintContaining(legacyKey) {
-		t.Fatalf("expected a would-sweep report naming the legacy key %q, got prints: %v", legacyKey, printer.prints)
+	if !printer.hasResultContaining(legacyKey) {
+		t.Fatalf("expected a would-sweep report naming the legacy key %q, got results: %v", legacyKey, printer.results)
 	}
 	otherLegacyKey := legacyArtifactKey("ns", "other", "1.0.0")
-	if printer.hasPrintContaining(otherLegacyKey) {
-		t.Fatalf("expected no would-sweep report for ns.other's own legacy key %q, got prints: %v", otherLegacyKey, printer.prints)
+	if printer.hasResultContaining(otherLegacyKey) {
+		t.Fatalf("expected no would-sweep report for ns.other's own legacy key %q, got results: %v", otherLegacyKey, printer.results)
 	}
 }
 
@@ -1772,6 +1844,7 @@ func TestRemoveUnusedAbortsOnRemoveAllError(t *testing.T) {
 		t.Fatalf("failed to chmod namespace dir read-only: %v", err)
 	}
 	t.Cleanup(func() {
+		//nolint:gosec // G302: helpers.DirMod is a directory mode.
 		if err := os.Chmod(namespaceDir, helpers.DirMod); err != nil {
 			t.Errorf("failed to restore namespace dir perms: %v", err)
 		}
@@ -1803,7 +1876,6 @@ func TestRemoveInstalledRemovesInfoDir(t *testing.T) {
 	// Hardened extraction leaves installed files read-only; removal must not
 	// depend on the file's own mode.
 	manifestPath := filepath.Join(installDir, "MANIFEST.json")
-	//nolint:gosec // read-only (not writable) is exactly the fixture this test needs, not a leak risk.
 	if err := os.Chmod(manifestPath, 0o444); err != nil {
 		t.Fatalf("failed to chmod MANIFEST.json read-only: %v", err)
 	}
@@ -1815,7 +1887,6 @@ func TestRemoveInstalledRemovesInfoDir(t *testing.T) {
 	// .info sidecar content is never CAS-backed, but removeInfoDir must be
 	// equally indifferent to a read-only file underneath it.
 	infoFile := filepath.Join(infoDir, "marker", "GALAXY.yml")
-	//nolint:gosec // read-only (not writable) is exactly the fixture this test needs, not a leak risk.
 	if err := os.WriteFile(infoFile, []byte("collection_info: {}\n"), 0o444); err != nil {
 		t.Fatalf("failed to write read-only .info file: %v", err)
 	}
@@ -2061,6 +2132,7 @@ func TestScanAbortsOnUnreadableCollectionDir(t *testing.T) {
 		if restored {
 			return
 		}
+		//nolint:gosec // G302: helpers.DirMod is a directory mode.
 		if err := os.Chmod(installDir, helpers.DirMod); err != nil {
 			t.Errorf("failed to restore collection dir perms: %v", err)
 		}
@@ -2123,6 +2195,7 @@ func TestDryRunReportsSweepPlanError(t *testing.T) {
 		t.Fatalf("failed to chmod extracted root unreadable: %v", err)
 	}
 	t.Cleanup(func() {
+		//nolint:gosec // G302: helpers.DirMod is a directory mode.
 		if err := os.Chmod(extractedRoot, helpers.DirMod); err != nil {
 			t.Errorf("failed to restore extracted root perms: %v", err)
 		}
@@ -2155,13 +2228,12 @@ func TestScanInstalledCollectionsMissingRootIsNotAnError(t *testing.T) {
 	defer func() { _ = ws.root.Close() }()
 	index := make(map[string][]installedCollection)
 	byKey := make(map[string][]installedCollection)
-	deps := make(map[string]map[string]string)
 
-	if err := scanInstalledCollections(noopPrinter{}, ws, index, byKey, deps); err != nil {
+	if err := scanInstalledCollections(noopPrinter{}, ws, index, byKey); err != nil {
 		t.Fatalf("expected nil error for a missing ansible_collections root, got %v", err)
 	}
-	if len(index) != 0 || len(byKey) != 0 || len(deps) != 0 {
-		t.Fatalf("expected no entries to be added, got index=%v byKey=%v deps=%v", index, byKey, deps)
+	if len(index) != 0 || len(byKey) != 0 {
+		t.Fatalf("expected no entries to be added, got index=%v byKey=%v", index, byKey)
 	}
 }
 
@@ -2177,13 +2249,12 @@ func TestScanNamespaceDirVanishedIsNotAnError(t *testing.T) {
 	defer func() { _ = ws.root.Close() }()
 	index := make(map[string][]installedCollection)
 	byKey := make(map[string][]installedCollection)
-	deps := make(map[string]map[string]string)
 
-	if err := scanNamespaceDir(noopPrinter{}, ws, "does-not-exist", index, byKey, deps); err != nil {
+	if err := scanNamespaceDir(noopPrinter{}, ws, "does-not-exist", index, byKey); err != nil {
 		t.Fatalf("expected nil error for a vanished namespace dir, got %v", err)
 	}
-	if len(index) != 0 || len(byKey) != 0 || len(deps) != 0 {
-		t.Fatalf("expected no entries to be added, got index=%v byKey=%v deps=%v", index, byKey, deps)
+	if len(index) != 0 || len(byKey) != 0 {
+		t.Fatalf("expected no entries to be added, got index=%v byKey=%v", index, byKey)
 	}
 }
 
@@ -2297,6 +2368,7 @@ func TestStartScansWorkspaceBehindRelativeSymlink(t *testing.T) {
 	if err := os.Symlink("real_ac", acLink); err != nil {
 		t.Skipf("symlinks unavailable on this platform: %v", err)
 	}
+	markCollectionInstalled(t, collectionsPath, "ns", "name", "1.0.0")
 
 	registerCleanupProject(t, cacheDir, collectionsPath)
 
@@ -2373,8 +2445,8 @@ func TestDryRunReportsNoCandidatesFromEscapingWorkspace(t *testing.T) {
 		t.Fatalf("expected dry-run Start to finish despite the escaping workspace, got %v", err)
 	}
 	// A candidate here would preview a removal no real run could perform.
-	if printer.hasPrintContaining("would remove outside.coll@1.0.0") {
-		t.Fatalf("expected no dry-run candidate for a collection outside the collections tree, got prints: %v", printer.prints)
+	if printer.hasResultContaining("Would remove outside.coll@1.0.0") {
+		t.Fatalf("expected no dry-run candidate for a collection outside the collections tree, got results: %v", printer.results)
 	}
 	// The skip warning must name the project.
 	if !printer.hasWarningContaining(`skipping project "escaping-project"`) {
@@ -2406,6 +2478,7 @@ func TestScanAbortsOnUnreadableWorkspaceRoot(t *testing.T) {
 		if restored {
 			return
 		}
+		//nolint:gosec // G302: helpers.DirMod is a directory mode.
 		if err := os.Chmod(acDir, helpers.DirMod); err != nil {
 			t.Errorf("failed to restore ansible_collections perms: %v", err)
 		}
@@ -2473,6 +2546,7 @@ func buildNamespaceSymlinkFixture(t *testing.T, cacheDir string, safe bool) stri
 		}
 		manifestPath = filepath.Join(hiddenNsDir, "name", "MANIFEST.json")
 	}
+	markCollectionInstalled(t, collectionsPath, "ns", "name", "1.0.0")
 
 	registerCleanupProject(t, cacheDir, collectionsPath)
 	return manifestPath
@@ -2549,6 +2623,7 @@ func buildNameSymlinkFixture(t *testing.T, cacheDir string, safe bool) (string, 
 		}
 		manifestPath = filepath.Join(hiddenNameDir, "MANIFEST.json")
 	}
+	markCollectionInstalled(t, collectionsPath, "ns", "name", "1.0.0")
 
 	registerCleanupProject(t, cacheDir, collectionsPath)
 	return manifestPath, namePath
@@ -2574,8 +2649,8 @@ func TestScanSkipsSymlinkedNameEntry(t *testing.T) {
 		}
 		// Without the name-level IsDir guard the symlink would be unlinked and
 		// reported removed; the no-op printer could not see that line.
-		if printer.hasPrintContaining("removed ns.name@1.0.0") {
-			t.Fatalf("expected the symlinked name entry not to be reported as removed, got prints: %v", printer.prints)
+		if printer.hasResultContaining("Removed ns.name@1.0.0") {
+			t.Fatalf("expected the symlinked name entry not to be reported as removed, got results: %v", printer.results)
 		}
 		// The entry itself must survive, not only go unreported.
 		if _, statErr := os.Lstat(entryPath); statErr != nil {
@@ -2801,6 +2876,7 @@ func runNonRegularManifestCase(
 		t.Fatalf("failed to create hostile name dir: %v", err)
 	}
 	manifestPath, targetPath := build(t, hostileCollectionsPath, nameDir)
+	markCollectionInstalled(t, hostileCollectionsPath, "ns", "name", "1.0.0")
 
 	healthyDownloadPath := t.TempDir()
 	healthyInstallDir := seedInstallTree(t, healthyDownloadPath)
@@ -2881,7 +2957,8 @@ func TestSweepExtractedStoreNoopWhenCacheDirEmpty(t *testing.T) {
 	runtime := newTestRuntime()
 	st := store.New()
 
-	sweepExtractedStore(t.Context(), cfg, runtime, st, map[string]bool{}, map[string][]installedCollection{}, roleReachability{})
+	sweepExtractedStore(t.Context(), cfg, runtime, st, map[string]bool{}, map[string][]installedCollection{},
+		roleReachability{}, unseenTrees{})
 }
 
 // TestStartLeavesExtractedCacheWhenNoSnapshotPersisted pins that with no
@@ -3073,8 +3150,8 @@ func TestDryRunReportsNoExtractedSweepWithNoPersistedSnapshot(t *testing.T) {
 		t.Fatalf("expected dry-run Start to succeed, got %v", err)
 	}
 
-	if printer.hasPrintContaining("would sweep extracted") {
-		t.Fatalf("expected no would-sweep-extracted report with no persisted snapshot, got prints: %v", printer.prints)
+	if printer.hasResultContaining("Would sweep extracted") {
+		t.Fatalf("expected no would-sweep-extracted report with no persisted snapshot, got results: %v", printer.results)
 	}
 	assertExtractedDirsSurvive(t, cacheDir, "sha-orphaned-by-no-snapshot")
 }
@@ -3084,7 +3161,7 @@ func TestDryRunReportsNoExtractedSweepWithNoPersistedSnapshot(t *testing.T) {
 // manifest; and buildReachable's two-phase, sorted-project reachability.
 
 // seedManifestWithIdentity writes, under ansible_collections/<dirNs>/<dirName>,
-// a MANIFEST.json that declares jsonNs.jsonName instead.
+// a MANIFEST.json that declares jsonNs.jsonName instead, marked as installed.
 func seedManifestWithIdentity(t *testing.T, root, dirNs, dirName, jsonNs, jsonName, version string) {
 	t.Helper()
 	installDir := filepath.Join(root, "ansible_collections", dirNs, dirName)
@@ -3095,6 +3172,7 @@ func seedManifestWithIdentity(t *testing.T, root, dirNs, dirName, jsonNs, jsonNa
 	if err := os.WriteFile(filepath.Join(installDir, "MANIFEST.json"), []byte(manifest), helpers.FileMod); err != nil {
 		t.Fatalf("failed to write manifest for %s/%s: %v", dirNs, dirName, err)
 	}
+	markCollectionInstalled(t, root, dirNs, dirName, version)
 }
 
 // TestScanIdentityComesFromWalkedDirectoryNotManifest pins that a manifest
@@ -3168,8 +3246,7 @@ func scanHostileEvilPkgRecord(t *testing.T, downloadPath string) installedCollec
 	defer func() { _ = ws.root.Close() }()
 	index := make(map[string][]installedCollection)
 	byKey := make(map[string][]installedCollection)
-	deps := make(map[string]map[string]string)
-	if err := scanCollectionDir(noopPrinter{}, ws, "evil", "pkg", index, byKey, deps); err != nil {
+	if err := scanCollectionDir(noopPrinter{}, ws, "evil", "pkg", index, byKey); err != nil {
 		t.Fatalf("failed to scan the hostile fixture: %v", err)
 	}
 	insts := byKey["evil.pkg@9.9.9"]
@@ -3390,11 +3467,14 @@ func buildStaleRegistryFixture(t *testing.T, cacheDir string, staleContent []byt
 	t.Helper()
 	staleDownloadPath := t.TempDir()
 	seedManifestAt(t, staleDownloadPath, "stale", "coll", "1.0.0")
-	staleReqPath := filepath.Join(t.TempDir(), "stale-requirements.yml")
-	if staleContent != nil {
-		if err := os.WriteFile(staleReqPath, staleContent, helpers.FileMod); err != nil {
-			t.Fatalf("failed to write stale project's requirements file: %v", err)
+	staleDir := t.TempDir()
+	staleReqPath := filepath.Join(staleDir, "stale-requirements.yml")
+	if staleContent == nil {
+		if err := os.Remove(staleDir); err != nil {
+			t.Fatalf("failed to remove the stale project's directory: %v", err)
 		}
+	} else if err := os.WriteFile(staleReqPath, staleContent, helpers.FileMod); err != nil {
+		t.Fatalf("failed to write stale project's requirements file: %v", err)
 	}
 
 	otherDownloadPath := t.TempDir()
@@ -3413,8 +3493,8 @@ func buildStaleRegistryFixture(t *testing.T, cacheDir string, staleContent []byt
 	return staleDownloadPath, otherInstallDir
 }
 
-// TestStaleRegistryEntryToleratedWithOtherProjectCleanup pins that a missing
-// requirements file is a warned stale entry and other projects still clean up.
+// TestStaleRegistryEntryToleratedWithOtherProjectCleanup pins that a project
+// whose directory is gone is a warned stale entry and others still clean up.
 func TestStaleRegistryEntryToleratedWithOtherProjectCleanup(t *testing.T) {
 	t.Parallel()
 	cacheDir := t.TempDir()
@@ -3555,6 +3635,7 @@ func TestScanNamespaceDirAbortsOnUnreadableNamespaceDir(t *testing.T) {
 		if restored {
 			return
 		}
+		//nolint:gosec // G302: helpers.DirMod is a directory mode.
 		if err := os.Chmod(nsDir, helpers.DirMod); err != nil {
 			t.Errorf("failed to restore namespace dir perms: %v", err)
 		}
@@ -3648,14 +3729,14 @@ func TestScanCollectionDirManifestMissingVersionPositiveControl(t *testing.T) {
 	}
 }
 
-// buildCollectionsPathFallbackFixture registers a project with an empty
-// CollectionsPath and an install under <project>/<fallbackDirName>, and
-// returns that install's directory.
-func buildCollectionsPathFallbackFixture(t *testing.T, cacheDir, fallbackDirName string) string {
+// buildUnrecordedCollectionsPathFixture registers a project with an empty
+// CollectionsPath and an install under <project>/<dirName>, the two names
+// cleanup once fell back to, and returns that install's directory.
+func buildUnrecordedCollectionsPathFixture(t *testing.T, cacheDir, dirName string) string {
 	t.Helper()
 	projectDir := t.TempDir()
-	fallbackRoot := filepath.Join(projectDir, fallbackDirName)
-	installDir := seedInstallTree(t, fallbackRoot)
+	unrecordedRoot := filepath.Join(projectDir, dirName)
+	installDir := seedInstallTree(t, unrecordedRoot)
 
 	reqPath := filepath.Join(projectDir, "requirements.yml")
 	if err := os.WriteFile(reqPath, []byte("collections: []\n"), helpers.FileMod); err != nil {
@@ -3669,49 +3750,50 @@ func buildCollectionsPathFallbackFixture(t *testing.T, cacheDir, fallbackDirName
 	return installDir
 }
 
-// TestOpenProjectWorkspaceFallsBackToDotCollections pins that an empty
-// CollectionsPath falls back to <project>/.collections, scanned and cleaned.
-func TestOpenProjectWorkspaceFallsBackToDotCollections(t *testing.T) {
+// TestOpenProjectWorkspaceSkipsDotCollectionsWithoutARecordedPath pins that
+// an empty CollectionsPath scans nothing, so an unreferenced install under
+// <project>/.collections, which no install recorded, survives.
+func TestOpenProjectWorkspaceSkipsDotCollectionsWithoutARecordedPath(t *testing.T) {
 	t.Parallel()
 	cacheDir := t.TempDir()
-	installDir := buildCollectionsPathFallbackFixture(t, cacheDir, ".collections")
+	installDir := buildUnrecordedCollectionsPathFixture(t, cacheDir, ".collections")
 
 	cfg := &config.Config{CacheDir: cacheDir, DryRun: false}
 	runtime := newTestRuntime()
 
 	if err := Start(t.Context(), cfg, runtime); err != nil {
-		t.Fatalf("expected Start to succeed scanning the .collections fallback, got %v", err)
+		t.Fatalf("expected Start to succeed with no collections path recorded, got %v", err)
 	}
 	manifestPath := filepath.Join(installDir, "MANIFEST.json")
-	if _, statErr := os.Stat(manifestPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected the unreferenced install under .collections to be removed, stat error: %v", statErr)
+	if _, statErr := os.Stat(manifestPath); statErr != nil {
+		t.Fatalf("expected the unrecorded install under .collections to survive, stat error: %v", statErr)
 	}
 }
 
-// TestOpenProjectWorkspaceFallsBackToCollections is
-// TestOpenProjectWorkspaceFallsBackToDotCollections's sibling for the second,
-// non-dotfile fallback candidate ("collections").
-func TestOpenProjectWorkspaceFallsBackToCollections(t *testing.T) {
+// TestOpenProjectWorkspaceSkipsCollectionsWithoutARecordedPath is
+// TestOpenProjectWorkspaceSkipsDotCollectionsWithoutARecordedPath's sibling
+// for "collections", the name a vendored tree beside the file often has.
+func TestOpenProjectWorkspaceSkipsCollectionsWithoutARecordedPath(t *testing.T) {
 	t.Parallel()
 	cacheDir := t.TempDir()
-	installDir := buildCollectionsPathFallbackFixture(t, cacheDir, "collections")
+	installDir := buildUnrecordedCollectionsPathFixture(t, cacheDir, "collections")
 
 	cfg := &config.Config{CacheDir: cacheDir, DryRun: false}
 	runtime := newTestRuntime()
 
 	if err := Start(t.Context(), cfg, runtime); err != nil {
-		t.Fatalf("expected Start to succeed scanning the collections fallback, got %v", err)
+		t.Fatalf("expected Start to succeed with no collections path recorded, got %v", err)
 	}
 	manifestPath := filepath.Join(installDir, "MANIFEST.json")
-	if _, statErr := os.Stat(manifestPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected the unreferenced install under collections to be removed, stat error: %v", statErr)
+	if _, statErr := os.Stat(manifestPath); statErr != nil {
+		t.Fatalf("expected the unrecorded install under collections to survive, stat error: %v", statErr)
 	}
 }
 
-// TestOpenProjectWorkspacePrefersRecordedCollectionsPathOverFallback pins
-// candidate order: the recorded CollectionsPath is opened first, so an
-// unreferenced collection under <project>/.collections survives.
-func TestOpenProjectWorkspacePrefersRecordedCollectionsPathOverFallback(t *testing.T) {
+// TestOpenProjectWorkspaceScansOnlyTheRecordedCollectionsPath pins that the
+// recorded CollectionsPath is the one tree scanned: its unreferenced install
+// is removed, one under <project>/.collections survives.
+func TestOpenProjectWorkspaceScansOnlyTheRecordedCollectionsPath(t *testing.T) {
 	t.Parallel()
 	cacheDir := t.TempDir()
 	projectDir := t.TempDir()
@@ -3719,14 +3801,14 @@ func TestOpenProjectWorkspacePrefersRecordedCollectionsPathOverFallback(t *testi
 	recordedPath := t.TempDir()
 	recordedInstallDir := seedInstallTree(t, recordedPath) // ns.name@1.0.0
 
-	fallbackRoot := filepath.Join(projectDir, ".collections")
-	fallbackInstallDir := filepath.Join(fallbackRoot, "ansible_collections", "sibling", "other")
-	if err := os.MkdirAll(fallbackInstallDir, helpers.DirMod); err != nil {
-		t.Fatalf("failed to create sibling fallback install dir: %v", err)
+	unrecordedRoot := filepath.Join(projectDir, ".collections")
+	unrecordedInstallDir := filepath.Join(unrecordedRoot, "ansible_collections", "sibling", "other")
+	if err := os.MkdirAll(unrecordedInstallDir, helpers.DirMod); err != nil {
+		t.Fatalf("failed to create sibling install dir: %v", err)
 	}
 	sibling := `{"collection_info": {"namespace": "sibling", "name": "other", "version": "1.0.0"}}`
-	fallbackManifestPath := filepath.Join(fallbackInstallDir, "MANIFEST.json")
-	if err := os.WriteFile(fallbackManifestPath, []byte(sibling), helpers.FileMod); err != nil {
+	unrecordedManifestPath := filepath.Join(unrecordedInstallDir, "MANIFEST.json")
+	if err := os.WriteFile(unrecordedManifestPath, []byte(sibling), helpers.FileMod); err != nil {
 		t.Fatalf("failed to write sibling manifest: %v", err)
 	}
 
@@ -3751,7 +3833,419 @@ func TestOpenProjectWorkspacePrefersRecordedCollectionsPathOverFallback(t *testi
 	if _, statErr := os.Stat(recordedManifest); !os.IsNotExist(statErr) {
 		t.Fatalf("expected the recorded CollectionsPath's unreferenced install to be removed, stat error: %v", statErr)
 	}
-	if _, statErr := os.Stat(fallbackManifestPath); statErr != nil {
+	if _, statErr := os.Stat(unrecordedManifestPath); statErr != nil {
 		t.Fatalf("expected the .collections sibling to survive untouched, stat error: %v", statErr)
+	}
+}
+
+// TestStartUnreadableRequirementsNamesTheWayOut pins the hint behind
+// ErrProjectRequirementsUnreadable: the recorded file, the project key and the
+// registry file the local backend read, so the operator knows what to edit.
+func TestStartUnreadableRequirementsNamesTheWayOut(t *testing.T) {
+	t.Parallel()
+	cacheDir := t.TempDir()
+	downloadPath := t.TempDir()
+	installDir := seedInstallTree(t, downloadPath)
+	reqPath := filepath.Join(t.TempDir(), "requirements.yml")
+	if err := os.WriteFile(reqPath, []byte("{invalid"), helpers.FileMod); err != nil {
+		t.Fatalf("failed to write corrupt requirements file: %v", err)
+	}
+	registerCleanupProjectAt(t, cacheDir, downloadPath, reqPath)
+
+	err := Start(t.Context(), &config.Config{CacheDir: cacheDir}, newTestRuntime())
+	if !errors.Is(err, helpers.ErrProjectRequirementsUnreadable) {
+		t.Fatalf("expected ErrProjectRequirementsUnreadable, got %v", err)
+	}
+	registryPath := filepath.Join(cacheDir, helpers.StoreDBProjects)
+	for _, want := range []string{
+		"fix or restore " + reqPath,
+		"move it away if no run in proj reads it any more",
+		`delete the "proj" entry from ` + registryPath,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to carry %q", err, want)
+		}
+	}
+	assertManifestSurvives(t, installDir)
+}
+
+// TestUnreadableProjectHintWithoutALocation pins the wording for a registry a
+// backend did not place, such as a test double's: the hint still names the
+// file and the key, and calls the registry by its role.
+func TestUnreadableProjectHintWithoutALocation(t *testing.T) {
+	t.Parallel()
+	got := unreadableProjectHint("", "/p", "/p/requirements.yml")
+	want := `fix or restore /p/requirements.yml, move it away if no run in /p reads it any more, ` +
+		`or delete the "/p" entry from the project registry`
+	if got != want {
+		t.Fatalf("unreadableProjectHint = %q, want %q", got, want)
+	}
+}
+
+// rememberedFilesFixture records one project whose latest file names nothing
+// and whose other remembered file, written by the caller, is the only one
+// naming the seeded ns.name; it returns that other file and the install dir.
+func rememberedFilesFixture(t *testing.T, cacheDir string) (string, string) {
+	t.Helper()
+	downloadPath := t.TempDir()
+	installDir := seedInstallTree(t, downloadPath)
+	projectDir := t.TempDir()
+	latest := filepath.Join(projectDir, "requirements.yml")
+	if err := os.WriteFile(latest, []byte("collections: []\n"), helpers.FileMod); err != nil {
+		t.Fatalf("write %s: %v", latest, err)
+	}
+	other := filepath.Join(projectDir, "requirements-dev.yml")
+	writeProjectRegistry(t, cacheDir, &store.ProjectRegistry{Projects: map[string]store.ProjectRecord{
+		projectDir: {
+			RequirementsFile:  latest,
+			RequirementsFiles: []string{other, latest},
+			CollectionsPath:   downloadPath,
+			LastRun:           time.Now().UTC(),
+		},
+	}})
+	return other, installDir
+}
+
+// TestStartTakesRootsFromEveryRememberedFile pins that a project's roots are
+// the union of every file its record remembers, each under the per-file
+// policy: a gone file warns and adds nothing, a broken one exits 2 naming it.
+func TestStartTakesRootsFromEveryRememberedFile(t *testing.T) {
+	t.Parallel()
+
+	t.Run("the other file keeps what only it reaches", func(t *testing.T) {
+		t.Parallel()
+		cacheDir := t.TempDir()
+		other, installDir := rememberedFilesFixture(t, cacheDir)
+		if err := os.WriteFile(other, []byte("collections:\n  - name: ns.name\n"), helpers.FileMod); err != nil {
+			t.Fatalf("write %s: %v", other, err)
+		}
+		if err := Start(t.Context(), &config.Config{CacheDir: cacheDir}, newTestRuntime()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		assertManifestSurvives(t, installDir)
+	})
+
+	t.Run("a gone file warns and the install goes", func(t *testing.T) {
+		t.Parallel()
+		cacheDir := t.TempDir()
+		other, installDir := rememberedFilesFixture(t, cacheDir)
+		printer := &recordingPrinter{}
+		if err := Start(t.Context(), &config.Config{CacheDir: cacheDir}, newTestRuntimeWith(printer)); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if !printer.hasWarningContaining(other + `" no longer exists`) {
+			t.Fatalf("expected a warning naming %s, got %v", other, printer.warnings)
+		}
+		if _, err := os.Stat(filepath.Join(installDir, "MANIFEST.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected ns.name removed once no remembered file reaches it, stat error: %v", err)
+		}
+	})
+
+	t.Run("a broken file stops the run naming it", func(t *testing.T) {
+		t.Parallel()
+		cacheDir := t.TempDir()
+		other, installDir := rememberedFilesFixture(t, cacheDir)
+		if err := os.WriteFile(other, []byte("{invalid"), helpers.FileMod); err != nil {
+			t.Fatalf("write %s: %v", other, err)
+		}
+		err := Start(t.Context(), &config.Config{CacheDir: cacheDir}, newTestRuntime())
+		if !errors.Is(err, helpers.ErrProjectRequirementsUnreadable) || !strings.Contains(err.Error(), "fix or restore "+other) {
+			t.Fatalf("Start error = %v, want ErrProjectRequirementsUnreadable naming %s", err, other)
+		}
+		assertManifestSurvives(t, installDir)
+	})
+}
+
+// TestOpenProjectWorkspaceStopsAtAnAbsentRecordedPath pins that a recorded
+// CollectionsPath gone from disk, as an ephemeral CI tree is, scans nothing:
+// an unreferenced install under <project>/.collections is never reached.
+func TestOpenProjectWorkspaceStopsAtAnAbsentRecordedPath(t *testing.T) {
+	t.Parallel()
+	cacheDir := t.TempDir()
+	projectDir := t.TempDir()
+	installDir := seedInstallTree(t, filepath.Join(projectDir, ".collections"))
+	reqPath := filepath.Join(projectDir, "requirements.yml")
+	if err := os.WriteFile(reqPath, []byte("collections: []\n"), helpers.FileMod); err != nil {
+		t.Fatalf("failed to write requirements file: %v", err)
+	}
+	gone := filepath.Join(t.TempDir(), "gone")
+	writeProjectRegistry(t, cacheDir, &store.ProjectRegistry{
+		Projects: map[string]store.ProjectRecord{
+			projectDir: {RequirementsFile: reqPath, CollectionsPath: gone, LastRun: time.Now().UTC()},
+		},
+	})
+
+	if err := Start(t.Context(), &config.Config{CacheDir: cacheDir}, newTestRuntime()); err != nil {
+		t.Fatalf("expected Start to succeed, got %v", err)
+	}
+	assertManifestSurvives(t, installDir)
+}
+
+// seedForeignCollection writes ns.name@version as ansible-galaxy installs it:
+// a MANIFEST.json with deps and a .info/GALAXY.yml, but no extract marker.
+func seedForeignCollection(t *testing.T, root, ns, name, version string, deps map[string]string) {
+	t.Helper()
+	installDir := filepath.Join(root, "ansible_collections", ns, name)
+	infoDir := filepath.Join(root, "ansible_collections", fmt.Sprintf("%s.%s-%s.info", ns, name, version))
+	for _, dir := range []string{installDir, infoDir} {
+		if err := os.MkdirAll(dir, helpers.DirMod); err != nil {
+			t.Fatalf("failed to create %s: %v", dir, err)
+		}
+	}
+	manifest := manifestJSON(ns, name, version, deps)
+	if err := os.WriteFile(filepath.Join(installDir, "MANIFEST.json"), []byte(manifest), helpers.FileMod); err != nil {
+		t.Fatalf("failed to write manifest for %s.%s: %v", ns, name, err)
+	}
+	galaxyYML := fmt.Sprintf("download_url: https://galaxy.example/%s-%s-%s.tar.gz\n", ns, name, version) +
+		fmt.Sprintf("format_version: 1.0.0\nname: %s\nnamespace: %s\nsignatures: []\nversion: %s\n", name, ns, version)
+	if err := os.WriteFile(filepath.Join(infoDir, "GALAXY.yml"), []byte(galaxyYML), helpers.FileMod); err != nil {
+		t.Fatalf("failed to write GALAXY.yml for %s.%s: %v", ns, name, err)
+	}
+}
+
+// seedForeignCacheEntries records ns.foreign@1.0.0 in the snapshot as an
+// earlier install would, with its extracted tree and scoped and legacy
+// artifacts, and returns the two artifact paths.
+func seedForeignCacheEntries(t *testing.T, cfg *config.Config, runtime *infra.Infra) []string {
+	t.Helper()
+	const source = "https://galaxy.example.com/api"
+	seedSnapshotInstalled(t, cfg, runtime, map[string]store.InstalledEntry{
+		"ns.foreign@1.0.0": {Source: source, ArtifactSHA256: testCollectionMarkerSHA},
+	})
+	seedExtractedDir(t, cfg.CacheDir, testCollectionMarkerSHA)
+	artifacts := []string{
+		filepath.Join(cfg.CacheDir, helpers.ArtifactKey(source, helpers.ArtifactFilename("ns", "foreign", "1.0.0"))),
+		filepath.Join(cfg.CacheDir, legacyArtifactKey("ns", "foreign", "1.0.0")),
+	}
+	for _, path := range artifacts {
+		if err := os.WriteFile(path, []byte("artifact-bytes"), helpers.FileMod); err != nil {
+			t.Fatalf("failed to seed artifact %s: %v", path, err)
+		}
+	}
+	return artifacts
+}
+
+// assertForeignCacheEntriesKept fails the test unless ns.foreign's GALAXY.yml,
+// artifacts, extracted tree and snapshot record all survived the run.
+func assertForeignCacheEntriesKept(t *testing.T, cfg *config.Config, runtime *infra.Infra, downloadPath string, artifacts []string) {
+	t.Helper()
+	galaxyYML := filepath.Join(downloadPath, "ansible_collections", "ns.foreign-1.0.0.info", "GALAXY.yml")
+	for _, path := range append([]string{galaxyYML}, artifacts...) {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("expected %s of the unmarked ns.foreign to survive: %v", path, err)
+		}
+	}
+	assertExtractedDirsSurvive(t, cfg.CacheDir, testCollectionMarkerSHA)
+	if _, ok := reloadStoreThroughFreshBackend(t, cfg, runtime).GetInstalled("ns.foreign@1.0.0"); !ok {
+		t.Fatal("expected the snapshot to keep its record of the unmarked ns.foreign")
+	}
+}
+
+// TestStartRemovesOnlyCollectionsThisToolInstalled: in one recorded tree an
+// unreached collection with no extract marker stays with its cached artifacts,
+// while a marked one goes; an unmarked copy's dependencies still count.
+func TestStartRemovesOnlyCollectionsThisToolInstalled(t *testing.T) {
+	t.Parallel()
+	cacheDir := t.TempDir()
+	downloadPath := t.TempDir()
+	seedManifestAt(t, downloadPath, "ns", "stale", "1.0.0")
+	seedManifestAt(t, downloadPath, "ns", "lib", "1.0.0")
+	seedForeignCollection(t, downloadPath, "ns", "app", "1.0.0", map[string]string{"ns.lib": ">=1.0.0"})
+	seedForeignCollection(t, downloadPath, "ns", "foreign", "1.0.0", nil)
+	reqPath := filepath.Join(t.TempDir(), "requirements.yml")
+	if err := os.WriteFile(reqPath, []byte("collections:\n  - name: ns.app\n"), helpers.FileMod); err != nil {
+		t.Fatalf("failed to write requirements file: %v", err)
+	}
+	registerCleanupProjectAt(t, cacheDir, downloadPath, reqPath)
+	printer := &recordingPrinter{}
+	runtime := newTestRuntimeWith(printer)
+	cfg := &config.Config{CacheDir: cacheDir}
+	artifacts := seedForeignCacheEntries(t, cfg, runtime)
+
+	if err := Start(t.Context(), cfg, runtime); err != nil {
+		t.Fatalf("expected Start to succeed, got %v", err)
+	}
+	assertManifestAbsentAt(t, downloadPath, "ns", "stale")
+	for _, name := range []string{"lib", "app", "foreign"} {
+		assertManifestPresentAt(t, downloadPath, "ns", name)
+	}
+	assertForeignCacheEntriesKept(t, cfg, runtime, downloadPath, artifacts)
+	if !printer.hasResultContaining("Removed ns.stale@1.0.0") || printer.hasResultContaining("Removed ns.foreign") {
+		t.Fatalf("expected ns.stale alone reported removed, got %v", printer.results)
+	}
+}
+
+// startOverUnreachedCopies runs Start over one recorded tree no requirement
+// reaches, seeded with ns.control as install leaves it plus what seed writes,
+// and checks that the control goes, so a kept copy is the rule's doing.
+func startOverUnreachedCopies(t *testing.T, seed func(root string)) (*recordingPrinter, string) {
+	t.Helper()
+	cacheDir := t.TempDir()
+	downloadPath := t.TempDir()
+	seedManifestAt(t, downloadPath, "ns", "control", "1.0.0")
+	seed(downloadPath)
+	reqPath := filepath.Join(t.TempDir(), "requirements.yml")
+	if err := os.WriteFile(reqPath, []byte("collections: []\n"), helpers.FileMod); err != nil {
+		t.Fatalf("failed to write requirements file: %v", err)
+	}
+	registerCleanupProjectAt(t, cacheDir, downloadPath, reqPath)
+	printer := &recordingPrinter{}
+	if err := Start(t.Context(), &config.Config{CacheDir: cacheDir}, newTestRuntimeWith(printer)); err != nil {
+		t.Fatalf("expected Start to succeed, got %v", err)
+	}
+	assertManifestAbsentAt(t, downloadPath, "ns", "control")
+	return printer, downloadPath
+}
+
+// TestStartRemovesACopyMarkedInsideItsOwnDirectory: a copy whose only marker
+// sits in the collection directory, where older releases wrote it, and still
+// matches the tree is this tool's, so an unreached one is removed.
+func TestStartRemovesACopyMarkedInsideItsOwnDirectory(t *testing.T) {
+	t.Parallel()
+	printer, downloadPath := startOverUnreachedCopies(t, func(root string) {
+		seedForeignCollection(t, root, "acme", "legacy", "2.0.0", nil)
+		writeCollectionMarker(t, root, "acme", "legacy", filepath.Join("ansible_collections", "acme", "legacy"))
+	})
+	assertManifestAbsentAt(t, downloadPath, "acme", "legacy")
+	if !printer.hasResultContaining("Removed acme.legacy@2.0.0") {
+		t.Fatalf("expected acme.legacy reported removed, got %v", printer.results)
+	}
+}
+
+// TestStartKeepsACopyWhoseMarkerNoLongerMatchesItsTree: a file added under a
+// marked copy, as an ansible-galaxy source install over it leaves the tree
+// beside this tool's .info, makes the copy another tool's, so it stays.
+func TestStartKeepsACopyWhoseMarkerNoLongerMatchesItsTree(t *testing.T) {
+	t.Parallel()
+	printer, downloadPath := startOverUnreachedCopies(t, func(root string) {
+		seedManifestAt(t, root, "ns", "drifted", "1.0.0")
+		filesJSON := filepath.Join(root, "ansible_collections", "ns", "drifted", "FILES.json")
+		if err := os.WriteFile(filesJSON, []byte(`{"files": [], "format": 1}`), helpers.FileMod); err != nil {
+			t.Fatalf("failed to write %s: %v", filesJSON, err)
+		}
+	})
+	assertManifestPresentAt(t, downloadPath, "ns", "drifted")
+	if printer.hasResultContaining("ns.drifted") {
+		t.Fatalf("expected ns.drifted neither removed nor reported, got %v", printer.results)
+	}
+}
+
+// TestStartKeepsACopyWhoseMarkerHoldsNoTally: the first releases wrote "ok"
+// in the collection directory, which proves no tree, so such a copy stays.
+func TestStartKeepsACopyWhoseMarkerHoldsNoTally(t *testing.T) {
+	t.Parallel()
+	printer, downloadPath := startOverUnreachedCopies(t, func(root string) {
+		seedForeignCollection(t, root, "ns", "ancient", "1.0.0", nil)
+		marker := filepath.Join(root, "ansible_collections", "ns", "ancient", helpers.ExtractMarkerPrefix+testCollectionMarkerSHA)
+		if err := os.WriteFile(marker, []byte("ok"), helpers.FileMod); err != nil {
+			t.Fatalf("failed to write %s: %v", marker, err)
+		}
+	})
+	assertManifestPresentAt(t, downloadPath, "ns", "ancient")
+	if printer.hasResultContaining("ns.ancient") {
+		t.Fatalf("expected ns.ancient neither removed nor reported, got %v", printer.results)
+	}
+}
+
+// TestStartKeepsWhatAKeptCopyDependsOn: an unreached copy another tool
+// installed stays, and so does this tool's copy of what its manifest needs,
+// since removing that would leave the kept copy broken.
+func TestStartKeepsWhatAKeptCopyDependsOn(t *testing.T) {
+	t.Parallel()
+	printer, downloadPath := startOverUnreachedCopies(t, func(root string) {
+		seedForeignCollection(t, root, "ns", "consumer", "1.0.0", map[string]string{"ns.dep": ">=1.0.0"})
+		seedManifestAt(t, root, "ns", "dep", "1.0.0")
+	})
+	for _, name := range []string{"consumer", "dep"} {
+		assertManifestPresentAt(t, downloadPath, "ns", name)
+	}
+	if printer.hasResultContaining("ns.dep") || printer.hasResultContaining("ns.consumer") {
+		t.Fatalf("expected ns.consumer and ns.dep neither removed nor reported, got %v", printer.results)
+	}
+}
+
+// startOverTwoProjects runs Start over two recorded projects, "pa" and "pb",
+// each with its own collections tree seeded by its seed func and its own
+// requirements body, and returns the printer and both trees.
+func startOverTwoProjects(t *testing.T, seedA, seedB func(root string), reqA, reqB string) (*recordingPrinter, string, string) {
+	t.Helper()
+	cacheDir := t.TempDir()
+	projects := make(map[string]store.ProjectRecord, 2)
+	roots := make([]string, 0, 2)
+	for i, p := range []struct {
+		seed func(root string)
+		key  string
+		req  string
+	}{{seed: seedA, key: "pa", req: reqA}, {seed: seedB, key: "pb", req: reqB}} {
+		root := t.TempDir()
+		p.seed(root)
+		reqPath := filepath.Join(t.TempDir(), "requirements.yml")
+		if err := os.WriteFile(reqPath, []byte(p.req), helpers.FileMod); err != nil {
+			t.Fatalf("failed to write requirements file %d: %v", i, err)
+		}
+		projects[p.key] = store.ProjectRecord{RequirementsFile: reqPath, CollectionsPath: root, LastRun: time.Now().UTC()}
+		roots = append(roots, root)
+	}
+	writeProjectRegistry(t, cacheDir, &store.ProjectRegistry{Projects: projects})
+	printer := &recordingPrinter{}
+	if err := Start(t.Context(), &config.Config{CacheDir: cacheDir}, newTestRuntimeWith(printer)); err != nil {
+		t.Fatalf("expected Start to succeed, got %v", err)
+	}
+	return printer, roots[0], roots[1]
+}
+
+// TestStartFollowsEveryCopysDependencies: two copies of ns.d@1.0.0 whose
+// manifests differ both count, so a kept copy's transitive dependency ns.e
+// stays even when the copy scanned last lists none.
+func TestStartFollowsEveryCopysDependencies(t *testing.T) {
+	t.Parallel()
+	_, pa, pb := startOverTwoProjects(t, func(root string) {
+		seedForeignCollection(t, root, "ns", "u", "1.0.0", map[string]string{"ns.d": "*"})
+		seedManifestWithDeps(t, root, "ns", "d", "1.0.0", map[string]string{"ns.e": ">=1.0.0"})
+		seedManifestAt(t, root, "ns", "e", "1.0.0")
+		seedManifestAt(t, root, "ns", "stale", "1.0.0")
+	}, func(root string) {
+		seedManifestAt(t, root, "ns", "d", "1.0.0")
+	}, "collections: []\n", "collections: []\n")
+	for _, name := range []string{"u", "d", "e"} {
+		assertManifestPresentAt(t, pa, "ns", name)
+	}
+	assertManifestPresentAt(t, pb, "ns", "d")
+	assertManifestAbsentAt(t, pa, "ns", "stale")
+}
+
+// TestStartKeepsTheDependenciesOfAReachedCopy: a root reaching ns.a@1.0.0
+// keeps what each of its copies depends on, the untrusted copy's as well.
+func TestStartKeepsTheDependenciesOfAReachedCopy(t *testing.T) {
+	t.Parallel()
+	_, pa, pb := startOverTwoProjects(t, func(root string) {
+		seedManifestWithDeps(t, root, "ns", "a", "1.0.0", map[string]string{"ns.x": ">=1.0.0"})
+		seedManifestAt(t, root, "ns", "x", "1.0.0")
+	}, func(root string) {
+		seedForeignCollection(t, root, "ns", "a", "1.0.0", map[string]string{"ns.y": ">=1.0.0"})
+		seedManifestAt(t, root, "ns", "y", "1.0.0")
+	}, "collections:\n  - name: ns.a\n", "collections: []\n")
+	assertManifestPresentAt(t, pa, "ns", "x")
+	assertManifestPresentAt(t, pb, "ns", "y")
+}
+
+// TestStartRemovesATrustedCopyOfAKeptCopysKey: keeping another tool's
+// ns.consumer and its dependency never marks ns.consumer itself, so this
+// tool's unreached copy of the same version elsewhere still goes.
+func TestStartRemovesATrustedCopyOfAKeptCopysKey(t *testing.T) {
+	t.Parallel()
+	printer, pa, pb := startOverTwoProjects(t, func(root string) {
+		seedManifestAt(t, root, "ns", "consumer", "1.0.0")
+		seedManifestAt(t, root, "ns", "stale", "1.0.0")
+	}, func(root string) {
+		seedForeignCollection(t, root, "ns", "consumer", "1.0.0", map[string]string{"ns.dep": ">=1.0.0"})
+		seedManifestAt(t, root, "ns", "dep", "1.0.0")
+	}, "collections: []\n", "collections: []\n")
+	assertManifestAbsentAt(t, pa, "ns", "consumer")
+	assertManifestAbsentAt(t, pa, "ns", "stale")
+	assertManifestPresentAt(t, pb, "ns", "consumer")
+	assertManifestPresentAt(t, pb, "ns", "dep")
+	if !printer.hasResultContaining("Removed ns.consumer@1.0.0") {
+		t.Fatalf("expected the trusted ns.consumer reported removed, got %v", printer.results)
 	}
 }

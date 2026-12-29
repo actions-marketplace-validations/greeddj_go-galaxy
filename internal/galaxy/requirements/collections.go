@@ -1,6 +1,6 @@
 // Package requirements parses requirements.yml and galaxy.toml into collection
-// and role entries. It is the boundary where every name, URL and signature
-// source is validated, and it refuses any shape this tool cannot install.
+// and role entries, validating every name, URL and signature source and refusing
+// any shape this tool cannot install; MigrateYAML renders the one as the other.
 package requirements
 
 import (
@@ -36,7 +36,9 @@ type CollectionRequirement struct {
 	Signatures []string
 }
 
-// Type values a requirements entry may carry. An empty type is Galaxy.
+// Type values a requirements entry may carry. A Galaxy collection entry
+// parses to the empty type, whether or not it spelled type: galaxy; a role
+// keeps TypeGalaxy.
 const (
 	TypeGalaxy = "galaxy"
 	TypeGit    = "git"
@@ -74,8 +76,12 @@ func Load(path, defaultSource string) (File, error) {
 }
 
 // Read returns a requirements file's bytes unparsed. Absence stays a bare
-// fs.ErrNotExist; any other failure wraps helpers.ErrRequirementsUnreadable.
+// fs.ErrNotExist, a path that is no regular file is refused before any open,
+// and any other failure wraps helpers.ErrRequirementsUnreadable.
 func Read(path string) ([]byte, error) {
+	if err := helpers.CheckRegularRequirementsFile(path); err != nil {
+		return nil, err
+	}
 	//nolint:gosec // path is user-provided requirements file.
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -84,13 +90,54 @@ func Read(path string) ([]byte, error) {
 	return data, err
 }
 
-// Parse parses requirements data.
+// Parse parses requirements data, every scalar read as the text written.
 func Parse(data []byte, defaultSource string) (File, error) {
-	var raw any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return File{}, fmt.Errorf("%w: %w", helpers.ErrInvalidRequirementsYAML, err)
+	raw, err := decodeYAML(data)
+	if err != nil {
+		return File{}, err
 	}
 	return parseRaw(raw, defaultSource)
+}
+
+// decodeYAML decodes requirements YAML with every scalar read as the text
+// written, so an unquoted 1.10 stays "1.10". One Decode of the retagged tree
+// keeps yaml's alias budget, merge keys and duplicate-key refusal.
+func decodeYAML(data []byte) (any, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("%w: %w", helpers.ErrInvalidRequirementsYAML, err)
+	}
+	keepScalarText(&root)
+	var raw any
+	if err := root.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("%w: %w", helpers.ErrInvalidRequirementsYAML, err)
+	}
+	return raw, nil
+}
+
+// YAML tags of the scalars keepScalarText turns into strings.
+const (
+	yamlTagStr       = "!!str"
+	yamlTagInt       = "!!int"
+	yamlTagFloat     = "!!float"
+	yamlTagBool      = "!!bool"
+	yamlTagTimestamp = "!!timestamp"
+	yamlTagBinary    = "!!binary"
+)
+
+// keepScalarText retags every number, bool, timestamp and binary scalar, keys
+// included, as a string; null and the merge key stay. An alias has no content
+// of its own, so the node it names is retagged where its anchor sits.
+func keepScalarText(n *yaml.Node) {
+	if n.Kind == yaml.ScalarNode {
+		switch n.ShortTag() {
+		case yamlTagInt, yamlTagFloat, yamlTagBool, yamlTagTimestamp, yamlTagBinary:
+			n.Tag = yamlTagStr
+		}
+	}
+	for _, child := range n.Content {
+		keepScalarText(child)
+	}
 }
 
 // parseRaw parses a decoded requirements payload. A mapping needs at least
@@ -125,9 +172,9 @@ func parseRaw(raw any, defaultSource string) (File, error) {
 	}
 }
 
-// parseCollectionList parses a list of collection items. A nil value (ansible
-// takes a bare "collections:" as an empty list) yields no entries; any other
-// non-list value is refused.
+// parseCollectionList parses a list of collection items, a refusal naming the
+// item's index. A nil value (ansible takes a bare "collections:" as an empty
+// list) yields no entries; any other non-list value is refused.
 func parseCollectionList(raw any, defaultSource string) (Collections, error) {
 	if raw == nil {
 		return nil, nil
@@ -137,10 +184,10 @@ func parseCollectionList(raw any, defaultSource string) (Collections, error) {
 		return nil, helpers.ErrInvalidCollectionsList
 	}
 	items := make(Collections, 0, len(list))
-	for _, item := range list {
+	for i, item := range list {
 		req, err := parseCollectionItem(item, defaultSource)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("collections[%d]: %w", i, err)
 		}
 		items = append(items, req)
 	}
@@ -162,7 +209,7 @@ func parseCollectionItem(item any, defaultSource string) (CollectionRequirement,
 	}
 	if !helpers.IsCollectionNamePart(req.Namespace) || !helpers.IsCollectionNamePart(req.Name) {
 		return CollectionRequirement{}, fmt.Errorf("%w: %q.%q must each match ^[a-z][a-z0-9_]*$",
-			helpers.ErrInvalidCollectionName, req.Namespace, req.Name)
+			helpers.ErrInvalidCollectionName, helpers.ValueForMessage(req.Namespace), helpers.ValueForMessage(req.Name))
 	}
 	return req, nil
 }
@@ -171,12 +218,18 @@ func parseCollectionItem(item any, defaultSource string) (CollectionRequirement,
 // apart so the alphabet check in parseCollectionItem covers both branches.
 func parseCollectionItemByShape(item any, defaultSource string) (CollectionRequirement, error) {
 	switch v := item.(type) {
+	case nil:
+		return CollectionRequirement{}, fmt.Errorf("%w: the entry has no value", helpers.ErrInvalidCollectionEntry)
 	case string:
 		return parseCollectionStringItem(v, defaultSource)
 	case map[string]any:
+		if err := checkEntryValues(helpers.ErrInvalidCollectionEntry, v, collectionTableKeys(), "signatures"); err != nil {
+			return CollectionRequirement{}, err
+		}
 		return parseCollectionMapItem(v, defaultSource)
 	default:
-		return CollectionRequirement{}, fmt.Errorf("%w: %v", helpers.ErrUnsupportedCollectionFormat, item)
+		return CollectionRequirement{}, fmt.Errorf("%w: a collection entry is a name or a mapping, not a %T",
+			helpers.ErrUnsupportedCollectionFormat, item)
 	}
 }
 
@@ -194,13 +247,13 @@ func parseCollectionStringItem(value string, defaultSource string) (CollectionRe
 		// download's own question.
 		return parseURLRequirement(name, "")
 	}
-	if looksLikeSourceName(name) {
+	if helpers.LooksLikeSourceName(name) {
 		return CollectionRequirement{}, fmt.Errorf("%w %q (only Galaxy API, git and url sources are supported)",
 			helpers.ErrUnsupportedCollectionSource, helpers.URLForMessage(name))
 	}
 	namespace, collection, ok := helpers.SplitFQDN(name)
 	if !ok {
-		return CollectionRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidCollectionName, name)
+		return CollectionRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidCollectionName, helpers.ValueForMessage(name))
 	}
 	return CollectionRequirement{
 		Namespace: namespace,
@@ -224,6 +277,7 @@ func parseCollectionMapItem(value map[string]any, defaultSource string) (Collect
 	if req.Type == TypeURL || (req.Type == "" && urlsource.IsHTTPURL(req.Name)) {
 		return parseURLMapItem(req, value)
 	}
+	req = foldGalaxyType(req)
 	if err := checkNamespaceNameConflict(req); err != nil {
 		return CollectionRequirement{}, err
 	}
@@ -231,13 +285,23 @@ func parseCollectionMapItem(value map[string]any, defaultSource string) (Collect
 	return finalizeCollectionRequirement(req, defaultSource, value)
 }
 
+// foldGalaxyType rewrites type: galaxy as the absent type it means, so both
+// spellings parse alike. It runs past the git and url dispatch, since an
+// explicit type must never reach that inference from the name.
+func foldGalaxyType(req CollectionRequirement) CollectionRequirement {
+	if req.Type == TypeGalaxy {
+		req.Type = ""
+	}
+	return req
+}
+
 func parseCollectionMapFields(value map[string]any) CollectionRequirement {
 	req := CollectionRequirement{}
 	if raw, ok := value["namespace"].(string); ok {
 		req.Namespace = strings.TrimSpace(raw)
 	}
-	if raw, ok := value["name"]; ok {
-		req.Name = strings.TrimSpace(fmt.Sprint(raw))
+	if raw, ok := value["name"].(string); ok {
+		req.Name = strings.TrimSpace(raw)
 	}
 	if raw, ok := value["source"].(string); ok {
 		req.Source = strings.TrimSpace(raw)
@@ -248,10 +312,28 @@ func parseCollectionMapFields(value map[string]any) CollectionRequirement {
 	if raw, ok := value["signatures"]; ok {
 		req.Signatures = parseStringList(raw)
 	}
-	if raw, ok := value["version"]; ok {
-		req.Version = strings.TrimSpace(fmt.Sprint(raw))
+	if raw, ok := value["version"].(string); ok {
+		req.Version = strings.TrimSpace(raw)
 	}
 	return req
+}
+
+// checkEntryValues refuses a key the entry is read by that was written with
+// no value or holds no string, in sorted key order, naming the key and never
+// the value; list names the one key a list of strings may fill.
+func checkEntryValues(sentinel error, entry map[string]any, known map[string]struct{}, list string) error {
+	for _, key := range sortedKeys(entry) {
+		if _, ok := known[key]; !ok {
+			continue
+		}
+		if entry[key] == nil {
+			return fmt.Errorf("%w: %s has no value; write one or leave the key out", sentinel, key)
+		}
+		if err := checkStringKey(sentinel, key, entry[key], key != list); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkNamespaceNameConflict refuses an explicit namespace beside a dotted
@@ -259,17 +341,18 @@ func parseCollectionMapFields(value map[string]any) CollectionRequirement {
 // normalizeCollectionName would silently replace name with its last segment.
 func checkNamespaceNameConflict(req CollectionRequirement) error {
 	if req.Namespace == "" || req.Name == "" || !strings.Contains(req.Name, ".") ||
-		req.Type != "" || looksLikeSourceName(req.Name) {
+		req.Type != "" || helpers.LooksLikeSourceName(req.Name) {
 		return nil
 	}
 	if _, _, ok := helpers.SplitFQDN(req.Name); !ok {
 		return nil
 	}
-	return fmt.Errorf("%w: namespace %q with dotted name %q", helpers.ErrConflictingNamespaceName, req.Namespace, req.Name)
+	return fmt.Errorf("%w: namespace %q with dotted name %q", helpers.ErrConflictingNamespaceName,
+		helpers.ValueForMessage(req.Namespace), helpers.ValueForMessage(req.Name))
 }
 
 func normalizeCollectionName(req CollectionRequirement) CollectionRequirement {
-	if req.Name == "" || !strings.Contains(req.Name, ".") || req.Type != "" || looksLikeSourceName(req.Name) {
+	if req.Name == "" || !strings.Contains(req.Name, ".") || req.Type != "" || helpers.LooksLikeSourceName(req.Name) {
 		return req
 	}
 	namespace, collection, ok := helpers.SplitFQDN(req.Name)
@@ -296,24 +379,22 @@ func finalizeCollectionRequirement(req CollectionRequirement, defaultSource stri
 }
 
 func validateRequirement(req CollectionRequirement, raw any) error {
-	// Checked before the req.Name branch below, which echoes raw in its
-	// error, so a userinfo-bearing source: is refused before it can print.
+	// The credential checks come first, so an entry carrying one in source:
+	// or signatures: is refused as that, whatever else is wrong with it.
 	if err := checkSourceUserinfo(req); err != nil {
 		return err
 	}
-	// Second, and ahead of the raw-echoing branch below for the same reason
-	// checkSourceUserinfo is first: a signatures: entry can carry a credential
-	// of its own, and this check refuses one without printing it.
 	if err := checkSignatureSources(req, raw); err != nil {
 		return err
 	}
 	if req.Name == "" {
-		return fmt.Errorf("%w: %v", helpers.ErrInvalidCollectionEntry, raw)
+		return fmt.Errorf("%w: name is missing or empty", helpers.ErrInvalidCollectionEntry)
 	}
-	if req.Type != "" && req.Type != TypeGalaxy {
-		return fmt.Errorf("%w %q (only galaxy, git and url are supported)", helpers.ErrUnsupportedCollectionType, req.Type)
+	if req.Type != "" {
+		return fmt.Errorf("%w %q (only galaxy, git and url are supported)",
+			helpers.ErrUnsupportedCollectionType, helpers.ValueForMessage(req.Type))
 	}
-	if req.Type == "" && looksLikeSourceName(req.Name) {
+	if helpers.LooksLikeSourceName(req.Name) {
 		return fmt.Errorf("%w %q (only Galaxy API, git and url sources are supported)",
 			helpers.ErrUnsupportedCollectionSource, helpers.URLForMessage(req.Name))
 	}
@@ -339,7 +420,7 @@ func checkGalaxySourceShape(req CollectionRequirement) error {
 // http(s) URL in name:). signatures:, source: and namespace: are refused, and
 // version: must be exact, as it is asserted against the MANIFEST.json.
 func parseURLMapItem(req CollectionRequirement, raw map[string]any) (CollectionRequirement, error) {
-	if value, ok := raw["signatures"]; ok && value != nil {
+	if _, ok := raw["signatures"]; ok {
 		return CollectionRequirement{}, fmt.Errorf("%w: a signatures key is not supported on a url requirement",
 			helpers.ErrInvalidCollectionEntry)
 	}
@@ -357,7 +438,7 @@ func parseURLMapItem(req CollectionRequirement, raw map[string]any) (CollectionR
 	}
 	if req.Version != "" && req.Version != "*" && !helpers.IsExactVersion(req.Version) {
 		return CollectionRequirement{}, fmt.Errorf("%w: url version %q is not an exact version",
-			helpers.ErrInvalidCollectionVersion, req.Version)
+			helpers.ErrInvalidCollectionVersion, helpers.ValueForMessage(req.Version))
 	}
 	version := req.Version
 	if version == "*" {
@@ -384,7 +465,7 @@ func parseURLRequirement(rawURL, version string) (CollectionRequirement, error) 
 // pointer in name:). With the URL in source:, name: may pick one collection;
 // signatures: is refused, since nobody signed an artifact built here.
 func parseGitMapItem(req CollectionRequirement, raw map[string]any) (CollectionRequirement, error) {
-	if value, ok := raw["signatures"]; ok && value != nil {
+	if _, ok := raw["signatures"]; ok {
 		return CollectionRequirement{}, fmt.Errorf("%w: a signatures key is not supported on a git requirement",
 			helpers.ErrInvalidCollectionEntry)
 	}
@@ -418,9 +499,11 @@ func gitCollectionName(req CollectionRequirement) (string, string, error) {
 	case req.Namespace != "":
 		return req.Namespace, req.Name, nil
 	}
+	// A URL or path is refused whole: split at a dot in its userinfo, each
+	// half would be quoted apart and the one past the dot left uncut.
 	namespace, name, ok := helpers.SplitFQDN(req.Name)
-	if !ok {
-		return "", "", fmt.Errorf("%w: %q", helpers.ErrInvalidCollectionName, req.Name)
+	if !ok || helpers.LooksLikeSourceName(req.Name) {
+		return "", "", fmt.Errorf("%w: %q", helpers.ErrInvalidCollectionName, helpers.ValueForMessage(req.Name))
 	}
 	return namespace, name, nil
 }
@@ -481,7 +564,7 @@ func checkSignatureSourceShape(raw any) error {
 		return nil
 	}
 	value, ok := item["signatures"]
-	if !ok || value == nil {
+	if !ok {
 		return nil
 	}
 	switch v := value.(type) {
@@ -514,7 +597,7 @@ func checkSourceUserinfo(req CollectionRequirement) error {
 		return nil
 	}
 	if parsed.User != nil {
-		return fmt.Errorf("%w: collection %q", helpers.ErrGalaxyServerURLUserinfo, req.Name)
+		return fmt.Errorf("%w: collection %q", helpers.ErrGalaxyServerURLUserinfo, helpers.ValueForMessage(req.Name))
 	}
 	return nil
 }
@@ -523,19 +606,19 @@ func applyRequirementDefaults(req CollectionRequirement, defaultSource string) C
 	if req.Version == "" {
 		req.Version = "*"
 	}
-	if req.Source == "" && (req.Type == "galaxy" || (req.Type == "" && !looksLikeSourceName(req.Name))) {
+	if req.Source == "" && req.Type == "" && !helpers.LooksLikeSourceName(req.Name) {
 		req.Source = defaultSource
 	}
 	return req
 }
 
 func normalizeRequirementNamespace(req CollectionRequirement) (CollectionRequirement, error) {
-	if req.Namespace != "" || req.Type != "" || looksLikeSourceName(req.Name) {
+	if req.Namespace != "" || req.Type != "" || helpers.LooksLikeSourceName(req.Name) {
 		return req, nil
 	}
 	namespace, collection, ok := helpers.SplitFQDN(req.Name)
 	if !ok {
-		return CollectionRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidCollectionName, req.Name)
+		return CollectionRequirement{}, fmt.Errorf("%w: %q", helpers.ErrInvalidCollectionName, helpers.ValueForMessage(req.Name))
 	}
 	req.Namespace = namespace
 	req.Name = collection
@@ -570,29 +653,6 @@ func parseStringList(value any) []string {
 		}
 		return []string{str}
 	}
-}
-
-// looksLikeSourceName reports whether the value looks like a URL or path.
-func looksLikeSourceName(value string) bool {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return false
-	}
-	lower := strings.ToLower(trimmed)
-	switch {
-	case strings.Contains(lower, "://"):
-		return true
-	case strings.HasPrefix(lower, "git+"):
-		return true
-	case strings.HasPrefix(lower, "git@"):
-		return true
-	case strings.HasPrefix(lower, "./"),
-		strings.HasPrefix(lower, "../"),
-		strings.HasPrefix(lower, "/"),
-		strings.HasPrefix(lower, "~"):
-		return true
-	}
-	return false
 }
 
 // RolesError reports that collections: parsed and roles: did not. Load and

@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -383,6 +385,26 @@ func TestLoadProjectRegistryRejectsCorruptObject(t *testing.T) {
 	}
 }
 
+// TestLoadStoreRejectsUndecodableObject pins that a snapshot object which
+// inflates but does not decode, before or after the schema probe, is
+// ErrCorruptStateObject (exit 9), not an unclassified error.
+func TestLoadStoreRejectsUndecodableObject(t *testing.T) {
+	t.Parallel()
+	for name, raw := range map[string]string{
+		"not JSON":                 `{"meta":`,
+		"current schema, bad body": fmt.Sprintf(`{"meta":{"schema_version":%d},"installed":"not an object"}`, helpers.StoreSnapshotSchemaVersion),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			b := newTestBackend(t)
+			putRawStoreObject(t.Context(), t, b, []byte(raw))
+			if _, err := b.LoadStore(t.Context()); !errors.Is(err, helpers.ErrCorruptStateObject) {
+				t.Fatalf("LoadStore error = %v, want helpers.ErrCorruptStateObject", err)
+			}
+		})
+	}
+}
+
 // TestLoadProjectRegistryMissingObjectReturnsEmpty is a regression guard: a
 // bucket that has never recorded a project must still return an empty,
 // initialized registry with a nil error.
@@ -681,9 +703,9 @@ func putRawStoreObject(ctx context.Context, t *testing.T, b *Backend, rawJSON []
 	}
 }
 
-// TestRecordProjectRoundTripsRolesPath proves the registry object carries the
-// recorded roles path resolved against the project directory, and that a run
-// recording none leaves the key out.
+// TestRecordProjectRoundTripsRolesPath proves the registry object carries an
+// install's relative paths made absolute against the working directory, as
+// install opens them, and that an install recording no roles path leaves the key out.
 func TestRecordProjectRoundTripsRolesPath(t *testing.T) {
 	t.Parallel()
 	b := newTestBackend(t)
@@ -691,7 +713,8 @@ func TestRecordProjectRoundTripsRolesPath(t *testing.T) {
 
 	projectDir := t.TempDir()
 	reqPath := filepath.Join(projectDir, "requirements.yml")
-	if err := b.RecordProject(ctx, reqPath, "collections", "roles"); err != nil {
+	run := store.ProjectRun{RequirementsFile: reqPath, CollectionsPath: "collections", RolesPath: "roles", Installs: true}
+	if err := b.RecordProject(ctx, run); err != nil {
 		t.Fatalf("RecordProject: %v", err)
 	}
 	registry, err := b.LoadProjectRegistry(ctx)
@@ -702,14 +725,19 @@ func TestRecordProjectRoundTripsRolesPath(t *testing.T) {
 	if !ok {
 		t.Fatalf("no record under %q, got %#v", projectDir, registry.Projects)
 	}
-	if want := filepath.Join(projectDir, "roles"); record.RolesPath != want {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if want := filepath.Join(cwd, "roles"); record.RolesPath != want {
 		t.Fatalf("RolesPath = %q, want %q", record.RolesPath, want)
 	}
-	if want := filepath.Join(projectDir, "collections"); record.CollectionsPath != want {
+	if want := filepath.Join(cwd, "collections"); record.CollectionsPath != want {
 		t.Fatalf("CollectionsPath = %q, want %q", record.CollectionsPath, want)
 	}
 
-	if err := b.RecordProject(ctx, reqPath, "collections", ""); err != nil {
+	run.RolesPath = ""
+	if err := b.RecordProject(ctx, run); err != nil {
 		t.Fatalf("RecordProject without a roles path: %v", err)
 	}
 	data, err := b.readObject(ctx, b.key(statePrefix, projectsObject))
@@ -718,5 +746,65 @@ func TestRecordProjectRoundTripsRolesPath(t *testing.T) {
 	}
 	if bytes.Contains(data, []byte("roles_path")) {
 		t.Fatalf("a record without a roles path carries roles_path: %s", data)
+	}
+}
+
+// TestLoadProjectRegistryNamesItsObject pins Location for the S3 registry, the
+// s3:// URL of the object cleanup's hint names, under the configured prefix,
+// both before any record exists and once one does.
+func TestLoadProjectRegistryNamesItsObject(t *testing.T) {
+	t.Parallel()
+	b := newTestBackend(t)
+	b.prefix = "ci/cache"
+	ctx := t.Context()
+	want := "s3://test/ci/cache/state/projects.json"
+
+	registry, err := b.LoadProjectRegistry(ctx)
+	if err != nil {
+		t.Fatalf("LoadProjectRegistry (absent): %v", err)
+	}
+	if registry.Location != want {
+		t.Fatalf("Location (absent) = %q, want %q", registry.Location, want)
+	}
+	if err := b.RecordProject(ctx, store.ProjectRun{RequirementsFile: filepath.Join(t.TempDir(), "requirements.yml")}); err != nil {
+		t.Fatalf("RecordProject: %v", err)
+	}
+	registry, err = b.LoadProjectRegistry(ctx)
+	if err != nil {
+		t.Fatalf("LoadProjectRegistry (written): %v", err)
+	}
+	if registry.Location != want {
+		t.Fatalf("Location (written) = %q, want %q", registry.Location, want)
+	}
+}
+
+// TestRecordProjectRemembersEveryFile pins that the S3 registry merges through
+// the same store rule as the local one: two files recorded in one directory
+// are both in the object while both exist, the later one as requirements_file.
+func TestRecordProjectRemembersEveryFile(t *testing.T) {
+	t.Parallel()
+	b := newTestBackend(t)
+	ctx := t.Context()
+	projectDir := t.TempDir()
+	first := filepath.Join(projectDir, "requirements.yml")
+	second := filepath.Join(projectDir, "requirements-dev.yml")
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, []byte("collections: []\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		if err := b.RecordProject(ctx, store.ProjectRun{RequirementsFile: path}); err != nil {
+			t.Fatalf("RecordProject(%s): %v", path, err)
+		}
+	}
+	registry, err := b.LoadProjectRegistry(ctx)
+	if err != nil {
+		t.Fatalf("LoadProjectRegistry: %v", err)
+	}
+	record := registry.Projects[projectDir]
+	if want := []string{second, first}; !slices.Equal(record.RequirementsFiles, want) {
+		t.Fatalf("RequirementsFiles = %q, want %q", record.RequirementsFiles, want)
+	}
+	if record.RequirementsFile != second {
+		t.Fatalf("RequirementsFile = %q, want the later %q", record.RequirementsFile, second)
 	}
 }

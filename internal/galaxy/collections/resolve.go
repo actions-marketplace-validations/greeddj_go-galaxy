@@ -35,12 +35,46 @@ const (
 	// re-solve: a subset of the requirements, so it neither replays the snapshot
 	// nor records its partial result; the caller records the merged graph.
 	resolveNestedPartial
+	// resolveTopLevelAnew is resolveTopLevel without the replay, for lock once
+	// a replayed version proved gone: it records its result as resolveTopLevel.
+	resolveTopLevelAnew
 )
 
 // resolveCollectionsInternal resolves versions and dependencies for roots.
 // --refresh bypasses only version-free answers (this snapshot, and non-exact
 // metadata via cache.PolicyForConstraint); --no-cache bypasses exact ones too.
 func resolveCollectionsInternal(
+	ctx context.Context,
+	deps collectionDeps,
+	roots []collection,
+	mode resolveMode,
+) (map[string]collection, map[string][]string, error) {
+	// No collection means nothing to solve, and recording an empty resolution
+	// would dirty every such run and evict the one another project replays.
+	if len(roots) == 0 {
+		return map[string]collection{}, map[string][]string{}, nil
+	}
+	for {
+		resolved, graph, err := resolveRoots(ctx, deps, roots, mode)
+		if err == nil || mode == resolveNestedPartial || !deps.lockPrefs.releaseRuledOutGitRoots(deps, err) {
+			return resolved, graph, err
+		}
+		// lock kept a git commit the requirements rule out: the roots holding it
+		// resolve again as if unlocked, from discovery forgotten, not replayed.
+		forgetDiscoveries(deps)
+	}
+}
+
+// forgetDiscoveries drops every git and url discovery of the run, removing
+// the --no-cache builds nobody took, for a resolve that discovers again.
+func forgetDiscoveries(deps collectionDeps) {
+	deps.gitMemo.reset()
+	deps.urlMemo.reset()
+}
+
+// resolveRoots is one attempt of resolveCollectionsInternal over roots, which
+// are not empty: discovery, then the snapshot replay or the solve.
+func resolveRoots(
 	ctx context.Context,
 	deps collectionDeps,
 	roots []collection,
@@ -78,7 +112,7 @@ func resolveCollectionsInternal(
 	if err != nil {
 		return nil, nil, err
 	}
-	recordResolutionIfNeeded(st, mode == resolveTopLevel, resolved, graph, reqHash, cfg.Server, reqSpec)
+	recordResolutionIfNeeded(st, mode != resolveNestedPartial, resolved, graph, reqHash, cfg.Server, reqSpec)
 	return resolved, graph, nil
 }
 
@@ -119,6 +153,11 @@ func resolveFromSnapshots(
 	st := deps.st
 
 	if resolved, graph, ok := loadResolvedFromSnapshot(cfg, st, roots, reqHash); ok {
+		// A replay that moved a galaxy.lock pin loses to the file: lock solves
+		// anew, preferring it. Every root matched, so no incremental one applies.
+		if !deps.lockPrefs.agreesWith(roots, resolved) {
+			return nil, nil, false, nil
+		}
 		return resolved, graph, true, nil
 	}
 	resolved, graph, ok, err := tryIncrementalResolve(ctx, deps, roots, reqSpec, reqHash)
@@ -469,9 +508,10 @@ func normalizeSignatures(signatures []string) []string {
 	return out
 }
 
-// normalizeRequirementConstraint normalizes a constraint for hashing.
+// normalizeRequirementConstraint is a constraint as the requirements spec
+// keys it: canonical, so a respelling replays, with match-all written "*".
 func normalizeRequirementConstraint(value string) string {
-	normalized := helpers.NormalizeConstraint(value)
+	normalized := helpers.CanonicalConstraint(value)
 	if normalized == "" {
 		return "*"
 	}
@@ -502,7 +542,8 @@ func exactVersionFromConstraints(constraints []string) (string, bool, error) {
 		}
 		if _, err := semver.NewVersion(candidate); err != nil {
 			if _, cErr := semver.NewConstraint(normalized); cErr != nil {
-				return "", false, fmt.Errorf("invalid version constraint %q: %w", raw, cErr)
+				//nolint:err113 // semver's error repeats the raw value, userinfo included, so it is dropped rather than wrapped
+				return "", false, fmt.Errorf("invalid version constraint %q", helpers.ValueForMessage(raw))
 			}
 			// A valid range/wildcard constraint (e.g. ">=1.0.0" or "1.x") is
 			// non-exact by definition; it contributes no pin.
@@ -582,19 +623,12 @@ func tryIncrementalResolve(
 	currentSpec map[string]store.RequirementSpec,
 	reqHash string,
 ) (map[string]collection, map[string][]string, bool, error) {
-	prevSpec := deps.st.RequirementsSnapshot()
-	if len(prevSpec) == 0 {
+	prevSpec, ok := recordedRequirementsSpec(deps.cfg, deps.st)
+	if !ok {
 		return nil, nil, false, nil
 	}
 
-	// The stored spec does not record --no-deps, so its signature is recomputed in
-	// this run's mode and must equal the persisted hash; a snapshot resolved in
-	// the other mode falls through to a fresh resolve.
-	if requirementsSignatureFromSpec(prevSpec, deps.cfg.NoDeps, serversSignature(deps.cfg)) != deps.st.MetaSnapshot().RequirementsHash {
-		return nil, nil, false, nil
-	}
-
-	unchangedRoots, changedRoots := splitRootsByChange(roots, currentSpec, prevSpec)
+	unchangedRoots, changedRoots := splitRootsByChange(roots, currentSpec, canonicalRequirementSpec(prevSpec))
 	if len(unchangedRoots) == 0 || len(changedRoots) == 0 {
 		return nil, nil, false, nil
 	}
@@ -633,7 +667,14 @@ func tryIncrementalResolveWithSnapshot(
 	if !expandGraphFromSnapshot(deps.cfg, mergedResolved, mergedGraph, resolvedSnap, graphSnap) {
 		return nil, nil, false, nil
 	}
-	if !validateMergedGraph(mergedResolved, mergedGraph) {
+	roots := slices.Concat(unchangedRoots, changedRoots)
+	if !validateMergedGraph(mergedResolved, mergedGraph) || !sourcesMatchRoots(roots, mergedResolved) {
+		return nil, nil, false, nil
+	}
+	stampGitRootRefs(mergedResolved, unchangedRoots)
+	// The preserved part is replayed, so a merge that moved a galaxy.lock pin
+	// is dropped before it is recorded, and the caller's full solve prefers it.
+	if !deps.lockPrefs.agreesWith(roots, mergedResolved) {
 		return nil, nil, false, nil
 	}
 
@@ -868,7 +909,13 @@ func requirementsSignatureFromSpec(spec map[string]store.RequirementSpec, noDeps
 		parts = append(parts, fmt.Sprintf("%s|%s|%s|%s|%s", fqdn, constraint, entry.Source, entry.Type, signatureKey))
 	}
 	slices.Sort(parts)
-	header := fmt.Sprintf("no-deps=%t\nservers=%s", noDeps, serversSig)
+	// "bound": a --no-deps resolution an older binary recorded may hold an exact
+	// pin on the first server without asking it, so none of those replays.
+	noDepsKey := "false"
+	if noDeps {
+		noDepsKey = "bound"
+	}
+	header := fmt.Sprintf("no-deps=%s\nservers=%s", noDepsKey, serversSig)
 	sum := sha256.Sum256([]byte(header + "\n" + strings.Join(parts, "\n")))
 	return hex.EncodeToString(sum[:])
 }
@@ -908,7 +955,7 @@ func loadResolvedFromSnapshot(
 	roots []collection,
 	reqHash string,
 ) (map[string]collection, map[string][]string, bool) {
-	if !snapshotMatchesRequirements(st, reqHash) {
+	if !snapshotMatchesRequirements(cfg, st, reqHash) {
 		return nil, nil, false
 	}
 	resolvedSnapshot, graphSnapshot, ok := loadSnapshotData(st)
@@ -919,16 +966,66 @@ func loadResolvedFromSnapshot(
 	if !ok {
 		return nil, nil, false
 	}
-	if !rootsMatchSnapshot(roots, resolved, graphSnapshot) {
+	if !rootsMatchSnapshot(roots, resolved, graphSnapshot) || !sourcesMatchRoots(roots, resolved) {
 		return nil, nil, false
 	}
+	stampGitRootRefs(resolved, roots)
 	filtered := filterGraphSnapshot(graphSnapshot, resolved)
 	return resolved, filtered, true
 }
 
-func snapshotMatchesRequirements(st *store.Store, reqHash string) bool {
-	meta := st.MetaSnapshot()
-	return meta.RequirementsHash != "" && meta.RequirementsHash == reqHash
+// stampGitRootRefs gives each replayed collection a git root expanded into
+// that root's ref: the requirements signature covers the locator, commit
+// included, but not the ref, so a ref respelled onto one commit replays.
+func stampGitRootRefs(resolved map[string]collection, roots []collection) {
+	for _, root := range roots {
+		col, ok := resolved[root.fqdn()]
+		if !ok || !root.isGit() || col.Source != root.Source {
+			continue
+		}
+		col.Ref = root.Ref
+		resolved[root.fqdn()] = col
+	}
+}
+
+// snapshotMatchesRequirements reports whether the snapshot was resolved for
+// these requirements: by its recorded hash, or by its recorded spec made
+// canonical, since an older release recorded each constraint as spelled.
+func snapshotMatchesRequirements(cfg *config.Config, st *store.Store, reqHash string) bool {
+	recorded := st.MetaSnapshot().RequirementsHash
+	if recorded == "" {
+		return false
+	}
+	if recorded == reqHash {
+		return true
+	}
+	prevSpec, ok := recordedRequirementsSpec(cfg, st)
+	return ok && requirementsSignatureFromSpec(canonicalRequirementSpec(prevSpec), cfg.NoDeps, serversSignature(cfg)) == reqHash
+}
+
+// recordedRequirementsSpec returns the snapshot's spec when the recorded hash
+// is its signature in this run's --no-deps mode and server list, which the
+// spec itself does not record; a snapshot of another mode is no match.
+func recordedRequirementsSpec(cfg *config.Config, st *store.Store) (map[string]store.RequirementSpec, bool) {
+	prevSpec := st.RequirementsSnapshot()
+	if len(prevSpec) == 0 {
+		return nil, false
+	}
+	if requirementsSignatureFromSpec(prevSpec, cfg.NoDeps, serversSignature(cfg)) != st.MetaSnapshot().RequirementsHash {
+		return nil, false
+	}
+	return prevSpec, true
+}
+
+// canonicalRequirementSpec returns a copy of spec with every constraint in
+// the form buildRequirementsSpec writes.
+func canonicalRequirementSpec(spec map[string]store.RequirementSpec) map[string]store.RequirementSpec {
+	out := make(map[string]store.RequirementSpec, len(spec))
+	for fqdn, entry := range spec {
+		entry.Constraint = normalizeRequirementConstraint(entry.Constraint)
+		out[fqdn] = entry
+	}
+	return out
 }
 
 func buildResolvedSnapshot(cfg *config.Config, resolvedSnapshot map[string]store.ResolvedEntry) (map[string]collection, bool) {
@@ -1011,6 +1108,25 @@ func rootsMatchSnapshot(roots []collection, resolved map[string]collection, grap
 	return true
 }
 
+// sourcesMatchRoots reports whether resolved holds a git or url collection
+// exactly where roots, as expanded this run, hold one, at the same locator: a
+// replayed closure may hold another project's sources, or a dropped root's.
+func sourcesMatchRoots(roots []collection, resolved map[string]collection) bool {
+	expanded := make(map[string]string, len(roots))
+	for _, root := range roots {
+		if root.isGit() || root.isURL() {
+			expanded[root.fqdn()] = root.Source
+		}
+	}
+	for fqdn, col := range resolved {
+		locator, asked := expanded[fqdn]
+		if (asked || col.isGit() || col.isURL()) && col.Source != locator {
+			return false
+		}
+	}
+	return true
+}
+
 // rootLocatorMatches reports whether col's snapshot source still matches a
 // locator-pinned root's own; a Galaxy root matches unconditionally, since
 // its winning server is the resolution's to pick.
@@ -1054,7 +1170,8 @@ func constraintSatisfied(version, constraint string) (bool, error) {
 	}
 	c, err := semver.NewConstraint(normalized)
 	if err != nil {
-		return false, fmt.Errorf("invalid constraint %q: %w", normalized, err)
+		//nolint:err113 // semver's error repeats the raw value, userinfo included, so it is dropped rather than wrapped
+		return false, fmt.Errorf("invalid constraint %q", helpers.ValueForMessage(normalized))
 	}
 	return c.Check(v), nil
 }

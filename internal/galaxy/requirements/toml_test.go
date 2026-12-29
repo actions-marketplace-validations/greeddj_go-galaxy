@@ -119,6 +119,11 @@ func sourcePairs() []tomlYAMLPair {
 			yaml: yamlCollections("name: acme.app\n    version: '>= 1.4.0'\n    source: automation_hub"),
 		},
 		{
+			name: "galaxy table with explicit type",
+			toml: tomlCollections(`{ name = "acme.app", type = "galaxy", version = ">= 1.4.0" }`),
+			yaml: yamlCollections("name: acme.app\n    type: galaxy\n    version: '>= 1.4.0'"),
+		},
+		{
 			name: "galaxy table with signatures",
 			toml: tomlCollections(`{ name = "acme.signed", version = "*", signatures = ["https://keys.example.com/a.asc"] }`),
 			yaml: yamlCollections("name: acme.signed\n    version: '*'\n    signatures:\n      - https://keys.example.com/a.asc"),
@@ -173,12 +178,26 @@ func rolePairs() []tomlYAMLPair {
 	}
 }
 
+// unquotedPairs are unquoted YAML numbers beside the galaxy.toml string that
+// spells the same text: both formats read the text written.
+func unquotedPairs() []tomlYAMLPair {
+	return []tomlYAMLPair{
+		{name: "unquoted trailing zero", toml: tomlCollections(`"ns.name 1.10"`), yaml: yamlCollections("name: ns.name\n    version: 1.10")},
+		{name: "unquoted partial", toml: tomlCollections(`"ns.name 1.0"`), yaml: yamlCollections("name: ns.name\n    version: 1.0")},
+		{
+			name: "unquoted git ref", toml: tomlCollections(`{ name = "git+https://git.example.com/acme/net.git", version = "1.10" }`),
+			yaml: yamlCollections("name: git+https://git.example.com/acme/net.git\n    version: 1.10"),
+		},
+		{name: "unquoted role version", toml: tomlRoles(`{ src = "a.b", version = "1.10" }`), yaml: yamlRoles("src: a.b\n    version: 1.10")},
+	}
+}
+
 // TestParseTOMLMatchesYAML pins that every galaxy.toml spelling parses to
 // the File its requirements.yml counterpart parses to, Warnings included, so
 // the two formats can never drift in what an entry means.
 func TestParseTOMLMatchesYAML(t *testing.T) {
 	t.Parallel()
-	cases := append(append(constraintPairs(), sourcePairs()...), rolePairs()...)
+	cases := append(append(append(constraintPairs(), sourcePairs()...), rolePairs()...), unquotedPairs()...)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -340,13 +359,17 @@ func tomlStringRefusalCases() []tomlRefusalCase {
 			name: "nested array", toml: tomlCollections(`["https://u:hunter2@h/x.tar.gz"]`),
 			wantErr: helpers.ErrUnsupportedCollectionFormat, wantMsg: "[]interface {}", notMsg: "hunter2",
 		},
+		{
+			name: "integer entry", toml: tomlCollections("12"),
+			wantErr: helpers.ErrUnsupportedCollectionFormat, wantMsg: "not a int64", notMsg: "12",
+		},
 		{name: "collections is a string", toml: "[project]\ncollections = \"x\"\n", wantErr: helpers.ErrInvalidCollectionsList},
 		{name: "collections is one table", toml: "[project.collections]\nname = \"ns.name\"\n", wantErr: helpers.ErrInvalidCollectionsList},
 	}
 }
 
 func tomlTableRefusalCases() []tomlRefusalCase {
-	return []tomlRefusalCase{
+	return append([]tomlRefusalCase{
 		{
 			name: "unknown key", toml: tomlCollections(`{ name = "ns.name", foo = "x" }`),
 			wantErr: helpers.ErrInvalidCollectionEntry, wantMsg: `unknown key "foo" on a collection entry`,
@@ -354,6 +377,11 @@ func tomlTableRefusalCases() []tomlRefusalCase {
 		{
 			name: "float version", toml: tomlCollections(`{ name = "ns.name", version = 1.0 }`),
 			wantErr: helpers.ErrInvalidCollectionEntry, wantMsg: "version is a float64, not a string", notMsg: "1",
+		},
+		{
+			// TOML has no null, so the no-value refusal has no TOML half.
+			name: "null version", toml: tomlCollections(`{ name = "ns.name", version = null }`),
+			wantErr: helpers.ErrInvalidRequirementsTOML,
 		},
 		{
 			name: "integer name", toml: tomlCollections(`{ name = 3 }`),
@@ -400,6 +428,55 @@ func tomlTableRefusalCases() []tomlRefusalCase {
 			toml:    tomlCollections(`{ name = "ssh://deploy:hunter2@h/x", version = "1.0.0.0" }`),
 			wantErr: helpers.ErrUnsupportedCollectionSource, notMsg: "hunter2",
 		},
+	}, append(tomlTypedGalaxyRefusalCases(), tomlValueEchoRefusalCases()...)...)
+}
+
+// tomlTypedGalaxyRefusalCases are table refusals that type = "galaxy" leaves
+// as they are without it: the constraint is still judged, and a pointer name
+// is refused as a source rather than inferred as one.
+func tomlTypedGalaxyRefusalCases() []tomlRefusalCase {
+	return []tomlRefusalCase{
+		{
+			name: "broken constraint in a typed galaxy table", toml: tomlCollections(`{ name = "acme.app", type = "galaxy", version = ">= 0..20" }`),
+			wantErr: helpers.ErrInvalidCollectionConstraint, wantMsg: `">= 0..20" for acme.app`,
+		},
+		{
+			name: "git pointer name in a typed galaxy table", toml: tomlCollections(`{ name = "git+https://h.example/a.git", type = "galaxy" }`),
+			wantErr: helpers.ErrUnsupportedCollectionSource,
+		},
+	}
+}
+
+// tomlValueEchoRefusalCases are table refusals that would quote a URL typed
+// into a key: the message must not carry its userinfo.
+func tomlValueEchoRefusalCases() []tomlRefusalCase {
+	return []tomlRefusalCase{
+		{
+			name:    "URL namespace",
+			toml:    tomlCollections(`{ namespace = "https://u:s3cret@h.example/x", name = "app" }`),
+			wantErr: helpers.ErrInvalidCollectionName, wantMsg: `"https://h.example/x"."app"`, notMsg: "s3cret",
+		},
+		{
+			name:    "URL namespace with no name",
+			toml:    tomlCollections(`{ namespace = "https://u:s3cret@h.example/x", type = "galaxy" }`),
+			wantErr: helpers.ErrInvalidCollectionEntry, wantMsg: "name is missing or empty", notMsg: "s3cret",
+		},
+		{
+			name:    "URL constraint",
+			toml:    tomlCollections(`{ name = "acme.app", version = "https://u:s3cret@h.example/x" }`),
+			wantErr: helpers.ErrInvalidCollectionConstraint, wantMsg: `"https://h.example/x" for acme.app`, notMsg: "s3cret",
+		},
+		{
+			name:    "URL type",
+			toml:    tomlCollections(`{ name = "acme.app", type = "https://u:s3cret@h.example/x" }`),
+			wantErr: helpers.ErrUnsupportedCollectionType, notMsg: "s3cret",
+		},
+		{
+			name: "git URL name with a dotted user",
+			toml: tomlCollections(
+				`{ type = "git", source = "https://h.example/r.git", name = "https://first.last:s3cret@hexample/x" }`),
+			wantErr: helpers.ErrInvalidCollectionName, wantMsg: `invalid collection name: "https://hexample/x"`, notMsg: "s3cret",
+		},
 	}
 }
 
@@ -437,6 +514,10 @@ func tomlRoleRefusalCases() []tomlRefusalCase {
 		{
 			name: "role integer scm", toml: withCollections(`{ src = "git+https://h/r.git", scm = 4 }`),
 			wantErr: helpers.ErrInvalidRoleEntry, wantMsg: "scm is a int64, not a string", wantRolesErr: true, wantCollections: 1,
+		},
+		{
+			name: "role URL install name", toml: withCollections(`{ src = "acme.role", name = "https://u:s3cret@h.example/x" }`),
+			wantErr: helpers.ErrInvalidRoleInstallName, notMsg: "s3cret", wantRolesErr: true, wantCollections: 1,
 		},
 		{
 			name: "role unknown key without collections", toml: tomlRoles(`{ src = "geerlingguy.docker", foo = "x" }`),

@@ -67,11 +67,11 @@ func newRoleTarget(root *os.Root, cfg *config.Config, r resolvedRole) (installTa
 	return installTarget{root: root, rel: r.Name, path: absoluteOrAsIs(filepath.Join(cfg.RolesPath, r.Name)), marker: r.Name}, true
 }
 
-// absoluteOrAsIs renders p absolute, or as given when it cannot. Cleanup
-// finds a role's record by its absolute install path, so the record must
-// not depend on how --roles-path was spelled.
+// absoluteOrAsIs renders p absolute by helpers.PhysicalAbs, the rule the
+// registry records roles_path by, or as given when it cannot: cleanup finds a
+// role's record by that install path, whatever --roles-path's spelling.
 func absoluteOrAsIs(p string) string {
-	abs, err := filepath.Abs(p)
+	abs, err := helpers.PhysicalAbs(p)
 	if err != nil {
 		return p
 	}
@@ -98,7 +98,7 @@ func installRoles(ctx context.Context, deps installDeps, res roleResolution, fai
 					"Failed: role %s", role.Name)
 				failures.recordRole(err)
 			} else {
-				deps.runtime.Output.OkVersionf(role.Version, "Installed: role %s", role.Name)
+				deps.runtime.Output.OkVersionf(role.Version, installedRoleNote(deps.st, role), "Installed: role %s", role.Name)
 			}
 		})
 	}
@@ -142,7 +142,8 @@ func installRole(ctx context.Context, deps installDeps, r resolvedRole) error {
 		return fmt.Errorf("failed to extract role %s: %w", r.Name, err)
 	}
 	runtime.Output.DebugSincef(extractStart, "%s", "Extract role "+r.Name)
-	recordRoleInstall(deps.st, r, target.path, sha, runtime.Now())
+	commitTime := gitArtifactCommitTime(ctx, runtime.Output, "role "+r.Name, r.Source, artifact.Path)
+	recordRoleInstall(deps.st, r, target.path, sha, runtime.Now(), commitTime)
 	return nil
 }
 
@@ -211,6 +212,11 @@ func checkRoleDirectoryOwned(target installTarget) (roleDirectoryOwner, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return roleDirectoryAbsent, nil
 		}
+		// A file where the directory belongs is no client's role either; a
+		// symlink keeps the escape refusal and its --roles-path remedy.
+		if info, statErr := target.root.Lstat(target.rel); statErr == nil && !info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
+			return roleDirectoryAbsent, foreignRoleDirectoryError(target)
+		}
 		return roleDirectoryAbsent, classifyRolesRootError(target.root, target.rel, err)
 	}
 	for _, e := range entries {
@@ -221,7 +227,13 @@ func checkRoleDirectoryOwned(target installTarget) (roleDirectoryOwner, error) {
 	if _, err := target.root.Stat(path.Join(target.rel, galaxyInstallInfoRel)); err == nil {
 		return roleDirectoryAnsible, nil
 	}
-	return roleDirectoryAbsent, fmt.Errorf("%w: %s appears to already exist and is not a Galaxy-installed role; "+
+	return roleDirectoryAbsent, foreignRoleDirectoryError(target)
+}
+
+// foreignRoleDirectoryError refuses what stands at target's path, which no
+// Galaxy client installed, naming the path and the remedy.
+func foreignRoleDirectoryError(target installTarget) error {
+	return fmt.Errorf("%w: %s appears to already exist and is not a Galaxy-installed role; "+
 		"remove it to let this tool manage it", helpers.ErrRoleDirectoryForeign, target.path)
 }
 
@@ -390,8 +402,8 @@ func classifyRolesRootError(root *os.Root, rel string, err error) error {
 }
 
 // recordRoleInstall records the installed role in the snapshot by install
-// name.
-func recordRoleInstall(st *store.Store, r resolvedRole, installPath, artifactSHA string, now time.Time) {
+// name, with the commit time gitArtifactCommitTime read, zero when unknown.
+func recordRoleInstall(st *store.Store, r resolvedRole, installPath, artifactSHA string, now, commitTime time.Time) {
 	if st == nil {
 		return
 	}
@@ -402,6 +414,7 @@ func recordRoleInstall(st *store.Store, r resolvedRole, installPath, artifactSHA
 		Version:        r.Version,
 		GalaxyName:     r.GalaxyName,
 		InstalledAt:    now.UTC(),
+		CommitTime:     commitTime.UTC(),
 		Deps:           r.Deps,
 	})
 }

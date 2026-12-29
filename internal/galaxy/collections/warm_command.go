@@ -34,7 +34,7 @@ func runWarm(ctx context.Context, cfg *config.Config, runtime *infra.Infra) erro
 // snapshot and writes the metrics report, against a backend runWarm already
 // opened and locked; it never releases or closes that backend itself.
 func warmWithState(ctx context.Context, cfg *config.Config, runtime *infra.Infra, state *installState, start time.Time) error {
-	roots, roleRoots, err := loadRoots(cfg, runtime)
+	roots, roleRoots, err := loadRootsAndRecordProject(ctx, cfg, runtime, state.backend, false)
 	if err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ func warmRoles(ctx context.Context, cfg *config.Config, runtime *infra.Infra, st
 					"Failed: role %s", role.Name)
 				failures.recordRole(err)
 			} else {
-				runtime.Output.OkVersionf(role.Version, "Cached: role %s", role.Name)
+				runtime.Output.OkVersionf(role.Version, "", "Cached: role %s", role.Name)
 			}
 		})
 	}
@@ -209,7 +209,7 @@ func warmCollections(
 					"Failed: %s.%s", col.Namespace, col.Name)
 				failures.record(err)
 			} else {
-				runtime.Output.OkVersionf(col.Version, "Cached: %s.%s", col.Namespace, col.Name)
+				runtime.Output.OkVersionf(col.Version, "", "Cached: %s.%s", col.Namespace, col.Name)
 			}
 		})
 	}
